@@ -192,7 +192,10 @@ def test_shortcut_preserves_unmanaged_file(tmp_path, monkeypatch):
     monkeypatch.setattr(sally, "SHORTCUT", shortcut)
     sally.shortcut(True)
     assert "--lab" in shortcut.read_text()
-    sally.shortcut(True, remove=True)
+    # Managed shortcut updates cleanly when mode/path changes
+    sally.shortcut(False)
+    assert "--lab" not in shortcut.read_text()
+    sally.shortcut(False, remove=True)
     assert not shortcut.exists()
     shortcut.write_text("custom")
     sally.shortcut(False)

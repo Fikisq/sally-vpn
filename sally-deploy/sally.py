@@ -258,14 +258,21 @@ def run_fresh_wizard(*, lab: bool = False) -> tuple[dict, dict[str, str], dict |
 
 
 SHORTCUT = Path("/usr/local/bin/sally")
+SHORTCUT_MARKER = "# managed by sally-deploy"
 
 
 def shortcut(lab, *, remove=False):
     script = shlex.quote(str(Path(__file__).resolve()))
-    body = f'#!/bin/sh\nexec /usr/bin/python3 -B {script}{" --lab" if lab else ""} "$@"\n'
-    if SHORTCUT.is_symlink() or (SHORTCUT.exists() and SHORTCUT.read_bytes() != body.encode()):
+    body = f'#!/bin/sh\n{SHORTCUT_MARKER}\nexec /usr/bin/python3 -B {script}{" --lab" if lab else ""} "$@"\n'
+    if SHORTCUT.is_symlink():
         print(f"  {SHORTCUT} занят. Запускайте sally.py вручную.")
-    elif remove:
+        return
+    if SHORTCUT.exists():
+        existing = SHORTCUT.read_bytes()
+        if existing != body.encode() and SHORTCUT_MARKER.encode() not in existing:
+            print(f"  {SHORTCUT} занят. Запускайте sally.py вручную.")
+            return
+    if remove:
         SHORTCUT.unlink(missing_ok=True)
     else:
         guest.save(SHORTCUT, body, 0o755)
