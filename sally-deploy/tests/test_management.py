@@ -53,13 +53,17 @@ def test_update_bot_panel_url_delegates_rollback_to_caller(tmp_path, monkeypatch
             raise RuntimeError("unready")
 
     monkeypatch.setattr(guest, "_wait_bot_ready", ready)
+    checked = []
+    monkeypatch.setattr(guest, "_check_bot_panel_access", lambda cmd: checked.append(cmd))
     with pytest.raises(RuntimeError, match="unready"):
         guest.update_bot_panel_url("https://test/new/", lab=False)
     # Single restart attempt; caller (reset_path) owns rolling back master + bot in order
     assert len([a for a in calls if "--no-deps" in a and a[-1] == "bot"]) == 1
+    assert checked == []
     guest.update_bot_panel_url("https://test/old/", lab=False)
     assert env.read_text() == old
     assert len([a for a in calls if "--no-deps" in a and a[-1] == "bot"]) == 2
+    assert len(checked) == 1
 
 
 def test_update_panel_credentials_partial(plan, monkeypatch):
@@ -385,3 +389,15 @@ def test_switch_node_transport_preserves_custom_sockopt_and_restores_exact_outbo
     assert tpl_state["outbounds"][0]["streamSettings"]["network"] == "xhttp"
     assert tpl_state["outbounds"][0]["streamSettings"]["sockopt"] == {"mark": 255, "tcpFastOpen": True}
     assert tpl_state["outbounds"][0]["customMeta"] == "keep-me"
+
+
+def test_check_bot_panel_access_probes_authenticated_api_from_container(monkeypatch, tmp_path):
+    monkeypatch.setattr(guest, "BOT_DIR", tmp_path)
+    calls = []
+    monkeypatch.setattr(guest, "run", lambda *a, **k: calls.append((a, k)) or "")
+    guest._check_bot_panel_access(["docker", "compose"])
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[:6] == ("docker", "compose", "exec", "-T", "bot", "python")
+    assert "PANEL_URL" in args[7] and "PANEL_TOKEN" in args[7] and "inbounds/list" in args[7]
+    assert kwargs["cwd"] == tmp_path

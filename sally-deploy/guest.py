@@ -932,6 +932,18 @@ def compose_command():
     return ["docker", "compose"] if run("docker", "compose", "version", check=False) else ["docker-compose"]
 
 
+def _check_bot_panel_access(compose_cmd: list[str]) -> None:
+    """Verify the running bot container can make an authenticated API call to PANEL_URL."""
+    probe = (
+        "import json, os, urllib.request; "
+        "url = os.environ['PANEL_URL'].rstrip('/') + '/panel/api/inbounds/list'; "
+        "req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + os.environ['PANEL_TOKEN']}); "
+        "res = json.loads(urllib.request.urlopen(req, timeout=10).read().decode()); "
+        "assert res.get('success'), res"
+    )
+    run(*compose_cmd, "exec", "-T", "bot", "python", "-c", probe, cwd=BOT_DIR)
+
+
 def update_bot_panel_url(url: str, *, lab: bool):
     env_file = BOT_DIR / ("lab.env.example" if lab else ".env")
     old = env_file.read_text(encoding="utf-8")
@@ -945,6 +957,7 @@ def update_bot_panel_url(url: str, *, lab: bool):
     else:
         run(*cmd, "up", "-d", "--no-deps", "bot", cwd=BOT_DIR)
         _wait_bot_ready(cmd)
+        _check_bot_panel_access(cmd)
 
 
 def service_status(host, *, lab, has_bot):
