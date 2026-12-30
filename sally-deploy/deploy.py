@@ -1,0 +1,857 @@
+"""Master-side orchestrator for Sally Deploy (install, add-node, remove-node, uninstall)."""
+
+import base64
+import contextlib
+import io
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import ssl
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+import guest
+import model
+import templates
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent
+STATE_DB = model.StateDB(guest.STATE / "deploy.sqlite")
+STOCK_URL = "https://github.com/MHSanaei/3x-ui/releases/download/v3.13.0/x-ui-linux-amd64.tar.gz"
+LAB_KNOWN_HOSTS = "/root/.ssh/sally_lab_hosts"
+PROD_KNOWN_HOSTS = str(guest.STATE / "known_hosts")
+
+SSH_BASE = [
+    "-F", "/dev/null",
+    "-o", "IdentitiesOnly=yes",
+    "-o", "ServerAliveInterval=8",
+    "-o", "ServerAliveCountMax=3",
+    "-o", "ConnectTimeout=8",
+    "-o", "ClearAllForwardings=yes",
+    "-o", "UpdateHostKeys=no",
+]
+
+REMOTE_RUNNER = """import json, sys, types
+tpl_src, guest_src, op, host, args = json.load(sys.stdin)
+tpl_mod = types.ModuleType('templates')
+exec(compile(tpl_src, 'templates.py', 'exec'), tpl_mod.__dict__)
+sys.modules['templates'] = tpl_mod
+ns = {}
+exec(compile(guest_src, 'guest.py', 'exec'), ns)
+try:
+    print(json.dumps({'result': ns['handle'](op, host, args)}))
+except Exception as exc:
+    msg = str(exc) if isinstance(exc, (ValueError, RuntimeError, OSError)) else type(exc).__name__
+    print(json.dumps({'error': msg}))
+"""
+
+SOCKETS: dict[str, str] = {}
+
+
+def _ssh_opts(lab: bool) -> list[str]:
+    if lab:
+        return [*SSH_BASE, "-o", f"UserKnownHostsFile={LAB_KNOWN_HOSTS}", "-o", "StrictHostKeyChecking=yes"]
+    guest.STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return [*SSH_BASE, "-o", f"UserKnownHostsFile={PROD_KNOWN_HOSTS}", "-o", "StrictHostKeyChecking=accept-new"]
+
+
+def ssh_command(host: dict, *, lab: bool = False) -> list[str]:
+    cmd = ["ssh", *_ssh_opts(lab), "-p", str(host["ssh_port"])]
+    if host.get("ssh_key"):
+        cmd += ["-i", host["ssh_key"], "-o", "BatchMode=yes"]
+    elif host["id"] in SOCKETS:
+        cmd += ["-S", SOCKETS[host["id"]], "-o", "BatchMode=yes"]
+    else:
+        raise ValueError(f"Нет активной SSH-сессии для {host['id']} (укажите ключ или войдите по паролю)")
+    return cmd + [f"{host['ssh_user']}@{host['ip']}"]
+
+
+@contextlib.contextmanager
+def connections(hosts: list[dict], *, lab: bool = False):
+    with contextlib.ExitStack() as stack:
+        for h in hosts:
+            if h["id"] == "master" or h.get("ssh_key"):
+                continue
+            folder = stack.enter_context(tempfile.TemporaryDirectory(dir="/run"))
+            sock = folder + "/ctl"
+            dest = f"{h['ssh_user']}@{h['ip']}"
+            params = ["ssh", *_ssh_opts(lab), "-p", str(h["ssh_port"]), "-S", sock]
+            print(f"  SSH · {h['name']} ({h['ip']}) · пароль запрашивает OpenSSH", flush=True)
+            res = subprocess.run(
+                [
+                    *params,
+                    "-MNf",
+                    "-o", "PreferredAuthentications=password",
+                    "-o", "NumberOfPasswordPrompts=1",
+                    dest,
+                ],
+                check=False,
+            )
+            if res.returncode:
+                raise RuntimeError(f"Не удалось открыть SSH-сеанс с {h['id']}")
+            SOCKETS[h["id"]] = sock
+            stack.callback(SOCKETS.pop, h["id"], None)
+            stack.callback(subprocess.run, [*params, "-O", "exit", dest], capture_output=True, check=False)
+        yield
+
+
+def _remote_cmd(host: dict, command: str, *, lab: bool = False) -> list[str]:
+    prefix = "" if host["ssh_user"] == "root" else "sudo -n "
+    return ssh_command(host, lab=lab) + [prefix + command]
+
+
+def call(host: dict, op: str, **args):
+    lab = bool(args.get("lab", False))
+    if host["id"] == "master":
+        return guest.handle(op, host, args)
+    tpl_src = (HERE / "templates.py").read_text(encoding="utf-8")
+    guest_src = (HERE / "guest.py").read_text(encoding="utf-8")
+    proc = subprocess.run(
+        _remote_cmd(host, "python3 -I -B -c " + shlex.quote(REMOTE_RUNNER), lab=lab),
+        input=json.dumps([tpl_src, guest_src, op, host, args]),
+        text=True,
+        capture_output=True,
+        timeout=1100,
+        check=False,
+    )
+    if proc.returncode:
+        raise RuntimeError(f"{host['id']} SSH: {proc.stderr[-260:].strip()}")
+    response = json.loads(proc.stdout)
+    if "error" in response:
+        raise RuntimeError(f"{host['id']}: {response['error']}")
+    return response["result"]
+
+
+def parallel(hosts: list[dict], work) -> dict:
+    if not hosts:
+        return {}
+    out = {}
+    errors = []
+    with ThreadPoolExecutor(max_workers=min(4, len(hosts))) as pool:
+        jobs = {pool.submit(work, h): h["id"] for h in hosts}
+        for fut in as_completed(jobs):
+            nid = jobs[fut]
+            try:
+                out[nid] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{nid}: {exc}")
+    if errors:
+        raise RuntimeError("\n".join(errors))
+    return out
+
+
+_GH_LATEST_RE = re.compile(
+    r"^https://github\.com/([^/]+)/([^/]+)/releases/latest/download/([^/?#]+)$"
+)
+
+
+def _resolve_github_asset_url(url: str, token: str) -> tuple[str, dict[str, str]]:
+    headers = {"User-Agent": "sally-deploy/2"}
+    match = _GH_LATEST_RE.match(url)
+    if token and match:
+        owner, repo, asset_name = match.groups()
+        api_req = urllib.request.Request(
+            f"https://api.github.com/repos/{owner}/{repo}/releases/latest",
+            headers={
+                "User-Agent": "sally-deploy/2",
+                "Accept": "application/vnd.github+json",
+                "Authorization": "Bearer " + token,
+            },
+        )
+        with urllib.request.urlopen(api_req, timeout=30) as resp:
+            release = json.load(resp)
+        for asset in release.get("assets") or []:
+            if asset.get("name") == asset_name and asset.get("url"):
+                headers["Authorization"] = "Bearer " + token
+                headers["Accept"] = "application/octet-stream"
+                return asset["url"], headers
+        raise ValueError(f"Ассет {asset_name} не найден в последнем релизе {owner}/{repo}")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return url, headers
+
+
+def _download(url: str, dest: Path, *, token: str = "") -> None:
+    resolved_url, headers = _resolve_github_asset_url(url, token)
+    req = urllib.request.Request(resolved_url, headers=headers)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                shutil.copyfileobj(resp, tmp)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    os.replace(tmp_path, dest)
+
+
+def _fetch_sha256_sidecar(url: str, *, token: str = "") -> str:
+    try:
+        resolved_url, headers = _resolve_github_asset_url(url + ".sha256", token)
+        req = urllib.request.Request(resolved_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            text = resp.read(256).decode("utf-8", errors="replace").strip()
+    except (OSError, ValueError):
+        return ""
+    match = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+    return match[1].lower() if match else ""
+
+
+def ensure_artifacts(plan: dict, *, include_master: bool = True) -> dict:
+    guest.CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stock = guest.CACHE / "panel.tgz"
+    if not stock.is_file() or guest.digest(stock) != guest.ARCHIVE_SHA:
+        _download(STOCK_URL, stock)
+        if guest.digest(stock) != guest.ARCHIVE_SHA:
+            stock.unlink(missing_ok=True)
+            raise ValueError("Контрольная сумма штатной 3x-ui 3.13.0 не совпала")
+
+    if not include_master:
+        return {"master_binary_sha256": ""}
+
+    art = plan.get("artifacts") or {}
+    expected_sha = str(art.get("master_binary_sha256") or "").strip().lower()
+    local_path = str(art.get("master_binary_path") or "").strip()
+    url = str(art.get("master_binary_url") or model.DEFAULT_MASTER_BINARY_URL).strip()
+    cached_master = guest.CACHE / "x-ui-sally"
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+    if local_path:
+        src = Path(local_path)
+        if not src.is_file():
+            raise ValueError(f"Локальный бинарник Sally 3x-ui не найден: {local_path}")
+        actual_sha = guest.digest(src)
+        if expected_sha and actual_sha != expected_sha:
+            raise ValueError(f"SHA-256 бинарника Sally 3x-ui не совпал ({actual_sha})")
+        if src.resolve() != cached_master.resolve():
+            shutil.copyfile(src, cached_master)
+        return {"master_binary_sha256": actual_sha}
+
+    if not expected_sha:
+        expected_sha = _fetch_sha256_sidecar(url, token=token)
+    if not plan.get("lab") and not expected_sha:
+        raise ValueError(
+            "В боевом режиме требуется SHA-256 бинарника Sally 3x-ui (укажите вручную или приложите .sha256 к релизу)"
+        )
+
+    if cached_master.is_file():
+        actual_sha = guest.digest(cached_master)
+        if not expected_sha or actual_sha == expected_sha:
+            return {"master_binary_sha256": actual_sha}
+
+    _download(url, cached_master, token=token)
+    actual_sha = guest.digest(cached_master)
+    if expected_sha and actual_sha != expected_sha:
+        cached_master.unlink(missing_ok=True)
+        raise ValueError(f"SHA-256 скачанного бинарника Sally 3x-ui не совпал ({actual_sha})")
+    return {"master_binary_sha256": actual_sha}
+
+
+def _push_stock_archive(host: dict, *, lab: bool = False) -> None:
+    if call(host, "digest", lab=lab):
+        return
+    stock = guest.CACHE / "panel.tgz"
+    with stock.open("rb") as src:
+        sent = subprocess.run(
+            _remote_cmd(host, f"dd status=none of={guest.CACHE / 'panel.tgz'}", lab=lab),
+            stdin=src,
+            capture_output=True,
+            timeout=240,
+            check=False,
+        )
+    if sent.returncode or not call(host, "digest", lab=lab):
+        raise RuntimeError(f"Не удалось передать архив 3x-ui на ноду {host['id']}")
+
+
+def package_bot_bundle(repo_root: Path = REPO_ROOT) -> bytes:
+    """Package allowlisted vps_bot files from the parent sally-vpn checkout."""
+    repo_root = Path(repo_root)
+    if not (repo_root / "compose.yaml").is_file():
+        raise ValueError(
+            f"Не найден compose.yaml в {repo_root} — запускайте установщик из клона sally-vpn"
+        )
+    files = [
+        "compose.yaml",
+        "pyproject.toml",
+        "uv.lock",
+        "deploy/Dockerfile",
+        "alembic.ini",
+        ".dockerignore",
+        "deploy/diag/Dockerfile",
+        "deploy/diag/worker.py",
+        "deploy/diag/sally-export-outbounds.py",
+        "deploy/diag/sally-export-outbounds.path",
+        "deploy/diag/sally-export-outbounds.service",
+    ]
+    for sub in ("src/vps_bot", "migrations", "migrations/versions"):
+        folder = repo_root / sub
+        if folder.is_dir():
+            for py in sorted(folder.glob("*.py")):
+                files.append(f"{sub}/{py.name}")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel in files:
+            full = repo_root / rel
+            if full.is_file():
+                tf.add(full, arcname=rel)
+    return buf.getvalue()
+
+
+def _install_lab_ca_bundle(pem_chunks: list[str]) -> None:
+    chunks = [p.strip() for p in pem_chunks if p and p.strip()]
+    if not chunks:
+        return
+    existing = guest.STATE / "ca.pem"
+    source = existing if existing.is_file() else Path("/etc/ssl/certs/ca-certificates.crt")
+    bundle = source.read_text(encoding="utf-8") if source.is_file() else ""
+    for pem in chunks:
+        ssl.PEM_cert_to_DER_cert(pem)
+        if pem not in bundle:
+            bundle = bundle.rstrip() + "\n\n" + pem + "\n"
+    changed = guest.save(existing, bundle)
+    unit = guest.SYSTEMD_DIR / "x-ui.service.d" / "20-sally.conf"
+    if guest.save(unit, f"[Service]\nEnvironment=SSL_CERT_FILE={existing}\n", 0o644):
+        guest.run("systemctl", "daemon-reload")
+        changed = True
+    if changed:
+        guest.run("systemctl", "restart", "x-ui")
+        guest.wait_panel()
+
+
+def _register_node(node: dict, sync_token: str, *, lab: bool) -> int:
+    nodes = guest.api("nodes/list") or []
+    existing = next(
+        (n for n in nodes if n.get("name") == node["id"] or n.get("address") == node["domain"]),
+        None,
+    )
+    payload = {
+        "name": node["id"],
+        "remark": node["name"],
+        "scheme": "https",
+        "address": node["domain"],
+        "port": node["ports"]["panel"],
+        "basePath": "/",
+        "apiToken": sync_token,
+        "enable": True,
+        "allowPrivateAddress": bool(lab),
+        "tlsVerifyMode": "verify",
+        "inboundSyncMode": "all",
+    }
+    if existing is None:
+        created = guest.api("nodes/add", payload)
+        return int(created["id"])
+    guest.api(f"nodes/update/{existing['id']}", payload)
+    return int(existing["id"])
+
+
+def _wait_nodes_online(node_ids: dict[str, int]) -> None:
+    if not node_ids:
+        return
+    wanted = set(node_ids.values())
+    for _ in range(35):
+        nodes = guest.api("nodes/list") or []
+        ready = {n["id"] for n in nodes if n.get("status") == "online"}
+        if wanted <= ready:
+            return
+        time.sleep(2)
+    raise RuntimeError("Ноды 3x-ui не перешли в статус online")
+
+
+def _master_x25519() -> tuple[str, str]:
+    out = guest.run(str(guest.PANEL / "bin/xray-linux-amd64"), "x25519")
+    priv = re.search(r"(?:PrivateKey|Private key):\s*(\S+)", out)
+    pub = re.search(r"(?:Password(?:\s*\(PublicKey\))?|PublicKey|Public key):\s*(\S+)", out)
+    if not priv or not pub:
+        raise RuntimeError("Не удалось сгенерировать ключи X25519 на мастере")
+    return priv[1], pub[1]
+
+
+def _ensure_host(inbound_id: int, remark: str, domain: str, port: int, sni: str) -> int:
+    active = guest.api("hosts/raw") or []
+    old = next(
+        (x for x in active if x.get("inboundId") == inbound_id and x.get("address") == domain),
+        None,
+    )
+    if old is not None:
+        return int(old["id"])
+    created = guest.api(
+        "hosts/add",
+        {
+            "inboundIds": [inbound_id],
+            "remark": remark,
+            "hosts": [domain],
+            "port": port,
+            "security": "same",
+            "sni": sni,
+            "isDisabled": False,
+        },
+    )
+    if isinstance(created, dict) and "id" in created:
+        return int(created["id"])
+    refreshed = guest.api("hosts/raw") or []
+    found = next(
+        (x for x in refreshed if x.get("inboundId") == inbound_id and x.get("address") == domain),
+        None,
+    )
+    return int(found["id"]) if found else 0
+
+
+def _ensure_node_inbounds_on_master(node: dict, node_db_id: int, node_xray: dict) -> dict:
+    """Wait for master to import node's local inbounds (via nodes/probe) and register direct Hosts."""
+    vless_ib = None
+    hy2_ib = None
+    want_hy2 = bool(node.get("hy2"))
+    probe_error = ""
+    for attempt in range(15):
+        inbounds = guest.api("inbounds/list") or []
+        vless_ib = next(
+            (
+                ib
+                for ib in inbounds
+                if ib.get("nodeId") == node_db_id
+                and ib.get("protocol") == "vless"
+                and ib.get("port") == node["ports"]["vless"]
+            ),
+            None,
+        )
+        hy2_ib = (
+            next(
+                (
+                    ib
+                    for ib in inbounds
+                    if ib.get("nodeId") == node_db_id
+                    and ib.get("protocol") == "hysteria"
+                    and ib.get("port") == node["ports"]["hy2"]
+                ),
+                None,
+            )
+            if want_hy2
+            else None
+        )
+        if vless_ib is not None and (not want_hy2 or hy2_ib is not None):
+            break
+        if attempt == 0:
+            try:
+                guest.api(f"nodes/probe/{node_db_id}", {})
+            except (RuntimeError, OSError) as exc:
+                probe_error = str(exc)
+        time.sleep(1)
+
+    if vless_ib is None:
+        detail = f" ({probe_error})" if probe_error else ""
+        raise RuntimeError(f"Мастер не получил VLESS-инбаунд ноды {node['id']}{detail}")
+    if want_hy2 and hy2_ib is None:
+        detail = f" ({probe_error})" if probe_error else ""
+        raise RuntimeError(f"Мастер не получил HY2-инбаунд ноды {node['id']}{detail}")
+
+    _ensure_host(vless_ib["id"], node["name"], node["domain"], node["ports"]["vless"], node["domain"])
+    if hy2_ib is not None:
+        _ensure_host(
+            hy2_ib["id"],
+            node["name"] + " Игры",
+            node["domain"],
+            node["ports"]["hy2"],
+            node["domain"],
+        )
+    return {"vless_id": vless_ib["id"], "hy2_id": hy2_ib["id"] if hy2_ib else None}
+
+
+def _sync_master_cascades(
+    plan: dict,
+    node_xray_map: dict[str, dict],
+    *,
+    replace_all: bool = True,
+) -> None:
+    master = plan["master"]
+    lab = bool(plan.get("lab"))
+    existing = guest.api("inbounds/list") or []
+    cascades_cfg = []
+
+    for node in plan["nodes"]:
+        cdom = node.get("cascade_domain")
+        cport = node.get("cascade_port")
+        if not cdom or not cport:
+            continue
+        nx = node_xray_map.get(node["id"])
+        if not nx:
+            continue
+        client_email = f"sally-cascade-{node['id']}"
+        client_res = call(
+            node,
+            "add_cascade_client",
+            client_uuid=str(uuid.uuid4()),
+            email=client_email,
+            lab=lab,
+        )
+        client_uuid = client_res["uuid"]
+
+        remark = model.reserve_name(node)
+        ib = next(
+            (x for x in existing if x.get("nodeId") is None and x.get("port") == cport),
+            None,
+        )
+        if ib is None:
+            priv, pub = _master_x25519()
+            short_ids = [secrets.token_hex(4), secrets.token_hex(8)]
+            payload = templates.build_cascade_inbound(
+                master,
+                node,
+                private_key=priv,
+                public_key=pub,
+                short_ids=short_ids,
+                remark=remark,
+            )
+            ib = guest.api("inbounds/add", payload)
+        inbound_tag = ib.get("tag") or f"in-{cport}-tcp"
+        _ensure_host(ib["id"], remark, cdom, master["ports"]["entry"], cdom)
+
+        outbound = templates.build_cascade_outbound(
+            node,
+            client_uuid=client_uuid,
+            public_key=nx["public_key"],
+            short_id=nx["short_id"],
+            xhttp_path=nx.get("xhttp_path", ""),
+        )
+        cascades_cfg.append({"node_id": node["id"], "inbound_tag": inbound_tag, "outbound": outbound})
+
+    settings = guest.api("setting/all", {}) or {}
+    raw_tpl = settings.get("xrayTemplateConfig") or "{}"
+    tpl = json.loads(raw_tpl) if isinstance(raw_tpl, str) else raw_tpl
+    merged = templates.merge_master_xray_cascades(tpl, cascades_cfg, replace_all=replace_all)
+    updated = dict(settings)
+    updated["xrayTemplateConfig"] = json.dumps(merged, ensure_ascii=False, indent=2)
+    guest.api("setting/update", updated)
+    guest.api("server/restartXrayService", {})
+
+
+def _load_sally_profile_meta() -> dict:
+    path = guest.STATE / "sally_profile.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_sally_profile_meta(meta: dict | None) -> None:
+    path = guest.STATE / "sally_profile.json"
+    if meta is None:
+        path.unlink(missing_ok=True)
+        return
+    if guest.STATE.is_dir():
+        guest.save(path, json.dumps(meta, ensure_ascii=False))
+
+
+def sync_sally_failover_profile(plan: dict) -> dict | None:
+    """Create or update the default Sally Failover profile (HY2 last in primary, cascades in reserve)."""
+    data = guest.api("sub-balancers/sally/data") or {}
+    hosts = data.get("hosts") or []
+    profiles = data.get("profiles") or []
+
+    direct_domains = {n["domain"]: n for n in plan["nodes"]}
+    cascade_domains = {n["cascade_domain"]: n for n in plan["nodes"] if n.get("cascade_domain")}
+
+    primary_vless = []
+    primary_hy2 = []
+    reserve = []
+
+    for h in hosts:
+        if h.get("kind") != "host":
+            continue
+        addr = str(h.get("address") or "").lower()
+        hid = int(h["id"])
+        if addr in cascade_domains:
+            reserve.append(hid)
+        elif addr in direct_domains:
+            remark = str(h.get("remark") or "")
+            if "Игры" in remark or "hysteria" in remark.lower():
+                primary_hy2.append(hid)
+            else:
+                primary_vless.append(hid)
+
+    primary = primary_vless + primary_hy2
+    meta = _load_sally_profile_meta()
+    saved_id = meta.get("id")
+    existing = next((p for p in profiles if saved_id and p.get("id") == saved_id), None)
+    if existing is None:
+        existing = next((p for p in profiles if p.get("remark") == "Автовыбор"), None)
+
+    if not primary or len(primary) + len(reserve) < 2:
+        if existing:
+            if not primary:
+                guest.api(
+                    "sub-balancers/sally/remove",
+                    {"id": existing["id"], "revision": existing["revision"]},
+                )
+                _save_sally_profile_meta(None)
+            elif existing.get("enabled"):
+                # The panel requires two endpoints even for disabled profiles.
+                guest.api("sub-balancers/sally/save", {**existing, "enabled": False})
+                _save_sally_profile_meta({"id": existing["id"], "auto_disabled": True})
+        return None
+
+    if existing is None or existing.get("enabled"):
+        enabled = True
+    else:
+        # Re-enable automatically only if sally-deploy itself disabled it earlier.
+        enabled = bool(meta.get("auto_disabled"))
+
+    payload = {
+        "id": existing["id"] if existing else 0,
+        "remark": existing.get("remark") or "Автовыбор" if existing else "Автовыбор",
+        "enabled": enabled,
+        "sortOrder": existing.get("sortOrder", 1) if existing else 1,
+        "strategy": "failover",
+        "primary": primary,
+        "reserve": reserve,
+        "clients": existing.get("clients", []) if existing else [],
+        "revision": existing.get("revision", 0) if existing else 0,
+    }
+    saved = guest.api("sub-balancers/sally/save", payload)
+    profile_id = (
+        saved["id"]
+        if isinstance(saved, dict) and isinstance(saved.get("id"), int) and saved["id"] > 0
+        else (existing["id"] if existing else None)
+    )
+    if profile_id:
+        _save_sally_profile_meta({"id": profile_id, "auto_disabled": False})
+    return saved
+
+
+def _deploy_bot_if_enabled(plan: dict, *, bot_secrets: dict | None, web_base_path: str) -> None:
+    bot_cfg = plan.get("bot") or {}
+    bot_host_id = bot_cfg.get("host")
+    if not bot_host_id:
+        return
+    lab = bool(plan.get("lab"))
+    master = plan["master"]
+    target = master if bot_host_id == "master" else next(n for n in plan["nodes"] if n["id"] == bot_host_id)
+    if (REPO_ROOT / "compose.yaml").is_file():
+        bundle_bytes = package_bot_bundle(REPO_ROOT)
+    elif lab and (guest.CACHE / "bot.tgz").is_file():
+        bundle_bytes = (guest.CACHE / "bot.tgz").read_bytes()
+    else:
+        bundle_bytes = package_bot_bundle(REPO_ROOT)
+    bundle_b64 = base64.b64encode(bundle_bytes).decode("ascii")
+    sub_base = (
+        bot_cfg.get("subscription_base")
+        or f"https://{master['domain']}{master['sub_path']}"
+    )
+    panel_url = f"https://{master['domain']}:{master['ports']['panel']}{web_base_path}"
+    args = {
+        "bundle_b64": bundle_b64,
+        "lab": lab,
+        "panel_url": panel_url,
+        "subscription_base": sub_base,
+    }
+    if not lab:
+        if not bot_secrets:
+            raise ValueError("Для боевого запуска бота требуются BOT_TOKEN и OWNER_ID")
+        args["panel_token"] = guest.create_bot_api_token()
+        args["bot_token"] = bot_secrets["bot_token"]
+        args["owner_id"] = int(bot_secrets["owner_id"])
+    call(target, "deploy_bot", **args)
+
+
+def install(
+    plan: dict,
+    *,
+    passwords: dict[str, str],
+    bot_secrets: dict | None = None,
+    auto: bool = False,
+) -> dict:
+    plan = model.normalize_plan(plan)
+    lab = bool(plan["lab"])
+    master = plan["master"]
+    nodes = plan["nodes"]
+    all_hosts = [master, *nodes]
+    bot_host_id = (plan.get("bot") or {}).get("host")
+    trusted = model.cluster_trusted_ips(plan)
+
+    with connections(nodes, lab=lab):
+        run_id = STATE_DB.start_run(plan)
+        STATE_DB.record_step(run_id, "artifacts")
+        art = ensure_artifacts(plan)
+
+        STATE_DB.record_step(run_id, "packages_and_ufw")
+        call(master, "packages", lab=lab, has_bot=(bot_host_id == "master"))
+        parallel(nodes, lambda n: call(n, "packages", lab=lab, has_bot=(bot_host_id == n["id"])))
+        parallel(nodes, lambda n: _push_stock_archive(n, lab=lab))
+
+        call(master, "system", trusted=trusted, lab=lab, has_bot=(bot_host_id == "master"))
+        parallel(nodes, lambda n: call(n, "system", trusted=trusted, lab=lab, has_bot=(bot_host_id == n["id"])))
+
+        STATE_DB.record_step(run_id, "panels_and_web")
+        master_panel = call(
+            master,
+            "panel",
+            password=passwords.get("master"),
+            master_binary_sha256=art["master_binary_sha256"],
+            lab=lab,
+            auto=auto,
+        )
+        node_panels = parallel(
+            nodes,
+            lambda n: call(n, "panel", password=passwords.get(n["id"]), lab=lab, auto=auto),
+        )
+
+        master_web = call(master, "web", plan=plan, lab=lab)
+        node_webs = parallel(nodes, lambda n: call(n, "web", lab=lab))
+
+        if lab:
+            _install_lab_ca_bundle([master_web.get("ca", ""), *(w.get("ca", "") for w in node_webs.values())])
+
+        profile = json.loads((HERE / "assets" / "profile.json").read_text(encoding="utf-8"))
+        call(master, "configure_master_subscriptions", plan=plan, profile=profile, lab=lab)
+
+        STATE_DB.record_step(run_id, "nodes_and_xray")
+        node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
+        node_db_ids = {
+            n["id"]: _register_node(n, node_panels[n["id"]]["node_sync_token"], lab=lab)
+            for n in nodes
+        }
+        _wait_nodes_online(node_db_ids)
+        for n in nodes:
+            _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]], node_xray[n["id"]])
+
+        STATE_DB.record_step(run_id, "cascades_and_failover")
+        _sync_master_cascades(plan, node_xray)
+        sync_sally_failover_profile(plan)
+
+        STATE_DB.record_step(run_id, "bot")
+        _deploy_bot_if_enabled(plan, bot_secrets=bot_secrets, web_base_path=master_panel["web_base_path"])
+
+        parallel(all_hosts, lambda h: call(h, "complete", lab=lab))
+        STATE_DB.save_plan(plan, step="ready")
+    return plan
+
+
+def add_node(
+    plan: dict,
+    node: dict,
+    *,
+    password: str | None = None,
+    auto: bool = False,
+) -> dict:
+    updated = model.add_node_to_plan(plan, node)
+    lab = bool(updated["lab"])
+    master = updated["master"]
+    added = next(n for n in updated["nodes"] if n["id"] == node["id"])
+    peers = [master, *(n for n in updated["nodes"] if n["id"] != added["id"])]
+    trusted = model.cluster_trusted_ips(updated)
+
+    with connections(updated["nodes"], lab=lab):
+        ensure_artifacts(updated, include_master=False)
+        call(added, "packages", lab=lab, has_bot=False)
+        _push_stock_archive(added, lab=lab)
+        call(added, "system", trusted=trusted, lab=lab, has_bot=False)
+
+        panel_res = call(added, "panel", password=password, lab=lab, auto=auto)
+        web_res = call(added, "web", lab=lab)
+        if lab and web_res.get("ca"):
+            _install_lab_ca_bundle([web_res["ca"]])
+
+        parallel(peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
+
+        node_xray = call(added, "configure_node_xray", lab=lab)
+        node_db_id = _register_node(added, panel_res["node_sync_token"], lab=lab)
+        _wait_nodes_online({added["id"]: node_db_id})
+        _ensure_node_inbounds_on_master(added, node_db_id, node_xray)
+
+        if added.get("cascade_domain"):
+            call(master, "web", plan=updated, lab=lab)
+            _sync_master_cascades(updated, {added["id"]: node_xray}, replace_all=False)
+
+        sync_sally_failover_profile(updated)
+        call(added, "complete", lab=lab)
+        STATE_DB.save_plan(updated, step="ready")
+    return updated
+
+
+def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
+    target = next((n for n in plan["nodes"] if n["id"] == node_id), None)
+    if target is None:
+        raise ValueError(f"Нода {node_id!r} не найдена в плане")
+    updated = model.remove_node_from_plan(plan, node_id)
+    lab = bool(updated["lab"])
+    master = updated["master"]
+    remaining = [master, *updated["nodes"]]
+    trusted = model.cluster_trusted_ips(updated)
+
+    ssh_targets = plan["nodes"] if wipe_host else updated["nodes"]
+    with connections(ssh_targets, lab=lab):
+        # 1. Remove target node from Sally Failover profile before deleting its Hosts.
+        sync_sally_failover_profile(updated)
+
+        inbounds = guest.api("inbounds/list") or []
+        hosts = guest.api("hosts/raw") or []
+        nodes_list = guest.api("nodes/list") or []
+        node_rec = next(
+            (n for n in nodes_list if n.get("name") == node_id or n.get("address") == target["domain"]),
+            None,
+        )
+
+        # 2. Clean Hosts matching target domain or cascade domain.
+        drop_addrs = {target["domain"]}
+        if target.get("cascade_domain"):
+            drop_addrs.add(target["cascade_domain"])
+        for h in hosts:
+            if str(h.get("address") or "").lower() in drop_addrs:
+                guest.api(f"hosts/del/{h['id']}", {})
+
+        # 3. Remove master's local cascade inbound/outbound/rule AND all inbounds attached to the node.
+        if target.get("cascade_port"):
+            for ib in inbounds:
+                if ib.get("nodeId") is None and ib.get("port") == target["cascade_port"]:
+                    guest.api(f"inbounds/del/{ib['id']}", {})
+            settings = guest.api("setting/all", {}) or {}
+            raw_tpl = settings.get("xrayTemplateConfig") or "{}"
+            tpl = json.loads(raw_tpl) if isinstance(raw_tpl, str) else raw_tpl
+            tag = f"cascade-{node_id}"
+            tpl["outbounds"] = [o for o in (tpl.get("outbounds") or []) if o.get("tag") != tag]
+            routing = dict(tpl.get("routing") or {})
+            routing["rules"] = [r for r in (routing.get("rules") or []) if r.get("outboundTag") != tag]
+            tpl["routing"] = routing
+            new_settings = dict(settings)
+            new_settings["xrayTemplateConfig"] = json.dumps(tpl, ensure_ascii=False, indent=2)
+            guest.api("setting/update", new_settings)
+            guest.api("server/restartXrayService", {})
+
+        if node_rec is not None:
+            for ib in inbounds:
+                if ib.get("nodeId") == node_rec["id"]:
+                    guest.api(f"inbounds/del/{ib['id']}", {})
+            guest.api(f"nodes/del/{node_rec['id']}", {})
+
+        # 4. Rebuild master Caddy/HAProxy without removed cascade and update UFW peers.
+        call(master, "web", plan=updated, lab=lab)
+        parallel(remaining, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
+
+        if wipe_host:
+            call(target, "teardown", lab=lab)
+
+        STATE_DB.save_plan(updated, step="ready")
+    return updated
+
+
+def uninstall(plan: dict) -> None:
+    lab = bool(plan.get("lab"))
+    master = plan["master"]
+    nodes = plan["nodes"]
+    with connections(nodes, lab=lab):
+        parallel(nodes, lambda n: call(n, "teardown", lab=lab))
+        call(master, "teardown", lab=lab)
+    STATE_DB.clear()

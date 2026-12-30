@@ -1,0 +1,2457 @@
+diff --git a/frontend/src/SallyProfiles.tsx b/frontend/src/SallyProfiles.tsx
+new file mode 100644
+index 0000000..68de3d6
+--- /dev/null
++++ b/frontend/src/SallyProfiles.tsx
+@@ -0,0 +1,383 @@
++import { countryFlag, countryName } from './pages/xray/outbounds/outbounds-tab-helpers';
++import { useId, useState } from 'react';
++import {
++  Button,
++  Dropdown,
++  Switch,
++  Tag,
++  Space,
++  Modal,
++  Select,
++  Form,
++  Typography,
++  Alert,
++  Input,
++  InputNumber,
++  type TableColumnType,
++} from 'antd';
++import { EditOutlined, MoreOutlined, DeleteOutlined } from '@ant-design/icons';
++import { selectTagRender } from '@/components/form';
++import type { DBInboundRecord } from './pages/inbounds/list/types';
++import { useGroups, type Profile, type SallyStrategy } from './sally';
++const isFailover = (x: Profile) => x.strategy === 'failover';
++const prefix = /^(?:\p{Regional_Indicator}{2}|⚡️?|🌍|🌐)\s*/u;
++const symbols = [
++  { value: '', label: 'Без значка' },
++  ...['⚡', '🌍', '🌐'].map((value) => ({ value, label: value })),
++  ...'EU RU DE NL FI SE NO DK PL LV LT EE GB FR CH AT CZ IT ES TR KZ AM GE US CA BR JP KR SG HK AU IN UA BY'
++    .split(' ')
++    .map((code) => ({
++      value: countryFlag(code),
++      label: countryFlag(code) + ' ' + countryName(code, 'ru'),
++    })),
++];
++export function useSally(
++  columns: TableColumnType<DBInboundRecord>[],
++  search: string,
++  node: number | 'all',
++  inbounds: readonly DBInboundRecord[],
++) {
++  const uid = useId();
++  const { profiles, people, hosts, query, post } = useGroups();
++  const [draft, set] = useState<Profile | null>(null);
++  const [mode, change] = useState('');
++  const [busy, wait] = useState(false);
++  function show(x: Profile, m: string) {
++    set({ ...x, strategy: isFailover(x) ? 'failover' : 'leastLoad' });
++    change(m);
++    void query.refetch();
++  }
++  function create() {
++    show(
++      {
++        id: 0,
++        remark: '⚡ Автовыбор',
++        enabled: true,
++        sortOrder: 1,
++        strategy: 'failover',
++        primary: [],
++        reserve: [],
++        clients: [],
++        revision: 0,
++      },
++      'edit',
++    );
++  }
++  async function save(p: Profile, action = 'save') {
++    wait(true);
++    try {
++      if (await post(action, p)) set(null);
++    } finally {
++      wait(false);
++    }
++  }
++  const byHost = new Map(hosts.map((h) => [h.id, h]));
++  const visible = profiles.filter(
++    (x) =>
++      (node === 'all' ||
++        [...x.primary, ...x.reserve].some((id) =>
++          inbounds.some((i) => i.id === byHost.get(id)?.inboundId && (i.nodeId ?? 0) === node),
++        )) &&
++      [
++        x.remark,
++        'автовыбор',
++        isFailover(x) ? 'failover' : 'leastLoad',
++        ...people.filter((c) => x.clients.includes(c.id)).map((c) => c.email),
++      ]
++        .join(' ')
++        .toLowerCase()
++        .includes(search.trim().toLowerCase()),
++  );
++  const rows: DBInboundRecord[] = visible.map((x) => ({
++    id: -x.id,
++    enable: x.enabled,
++    remark: x.remark,
++    subSortIndex: x.sortOrder,
++    port: 0,
++    protocol: isFailover(x) ? 'Failover' : 'leastLoad',
++    up: 0,
++    down: 0,
++    total: 0,
++    expiryTime: 0,
++    _expiryTime: null,
++    settings: {},
++    streamSettings: {},
++  }));
++  const actions = (x: Profile) => (
++    <Space size={2}>
++      <Button
++        size="small"
++        type="text"
++        aria-label={'Изменить ' + x.remark}
++        icon={<EditOutlined aria-hidden />}
++        onClick={() => show(x, 'edit')}
++      />
++      <Dropdown
++        trigger={['click']}
++        menu={{
++          items: [
++            {
++              key: 'delete',
++              danger: true,
++              icon: <DeleteOutlined aria-hidden />,
++              label: 'Удалить',
++            },
++          ],
++          onClick: (e) => show(x, e.key),
++        }}
++      >
++        <Button
++          aria-label={'Меню ' + x.remark}
++          type="text"
++          size="small"
++          icon={<MoreOutlined aria-hidden />}
++        />
++      </Dropdown>
++    </Space>
++  );
++  function cell(key: string, x: Profile) {
++    switch (key) {
++      case 'id':
++        return 'A' + x.id;
++      case 'action':
++        return actions(x);
++      case 'enable':
++        return (
++          <Switch
++            aria-label={'Включить ' + x.remark}
++            checked={x.enabled}
++            disabled={busy}
++            loading={busy}
++            onChange={(enabled) => save({ ...x, enabled })}
++          />
++        );
++      case 'remark':
++        return <Typography.Link onClick={() => show(x, 'edit')}>{x.remark}</Typography.Link>;
++      case 'node':
++        return (
++          <Tag color="blue">
++            {x.primary.length} осн. + {x.reserve.length} рез.
++          </Tag>
++        );
++      case 'subSortIndex':
++        return x.sortOrder;
++      case 'protocol':
++        return isFailover(x) ? (
++          <Tag color="geekblue">Failover</Tag>
++        ) : (
++          <Tag color="purple">leastLoad</Tag>
++        );
++      case 'clients':
++        return <span title="Назначения меняются в карточке клиента">{x.clients.length}</span>;
++      default:
++        return '—';
++    }
++  }
++  const mixed = columns.map((c) => ({
++    ...c,
++    render: (value: unknown, row: DBInboundRecord, i: number) =>
++      row.id < 0
++        ? cell(
++            String(c.key),
++            profiles.find((x) => x.id === -row.id)!,
++          )
++        : c.render
++          ? c.render(value, row, i)
++          : (value as string),
++  }));
++  const mobile = visible.map((g) => (
++    <div className="inbound-card" key={g.id}>
++      <div className="card-head">
++        {cell('remark', g)}
++        {actions(g)}
++      </div>
++      <Space wrap>
++        {cell('enable', g)}
++        {cell('protocol', g)}
++        {cell('clients', g)}
++      </Space>
++    </div>
++  ));
++  const pick = (key: 'primary' | 'reserve') => {
++    if (!draft) return null;
++    const unavailable = draft[key]
++      .filter((id) => !byHost.has(id))
++      .map((id) => {
++        const ib = id < 0 ? inbounds.find((i) => i.id === -id) : undefined;
++        const label =
++          id < 0 ? `Недоступно · Инбаунд ${ib?.remark || '#' + -id}` : `Недоступно · Host #${id}`;
++        return { label, value: id };
++      });
++    return (
++      <Form.Item
++        required={key === 'primary'}
++        htmlFor={`${uid}-${key}`}
++        label={key === 'primary' ? 'Основные подключения' : 'Резервные подключения'}
++      >
++        <Select
++          id={`${uid}-${key}`}
++          mode="multiple"
++          tagRender={selectTagRender}
++          optionFilterProp="label"
++          placeholder="Выберите инбаунды или Hosts"
++          value={draft[key]}
++          onChange={(v) => set({ ...draft, [key]: v })}
++          options={[
++            ...(['inbound', 'host'] as const).map((kind) => ({
++              label: kind === 'inbound' ? 'Прямые инбаунды' : 'Hosts',
++              options: hosts
++                .filter((h) => h.kind === kind)
++                .map((h) => ({
++                  label: [
++                    h.kind === 'inbound' ? 'Инбаунд' : 'Host',
++                    h.kind === 'host'
++                      ? inbounds.find((i) => i.id === h.inboundId)?.remark
++                      : undefined,
++                    h.remark,
++                    h.kind === 'inbound'
++                      ? [
++                          inbounds.find((i) => i.id === h.inboundId)?.protocol?.toUpperCase(),
++                          h.port,
++                        ]
++                          .filter(Boolean)
++                          .join(' : ')
++                      : h.address + (h.port ? ':' + h.port : ''),
++                  ]
++                    .filter(Boolean)
++                    .join(' · '),
++                  value: h.id,
++                  disabled: draft[key === 'primary' ? 'reserve' : 'primary'].includes(h.id),
++                })),
++            })),
++            { label: 'Недоступные подключения', options: unavailable },
++          ].filter((g) => g.options.length > 0)}
++        />
++      </Form.Item>
++    );
++  };
++  const ids = draft ? [...draft.primary, ...draft.reserve] : [];
++  const saved = profiles.find((p) => p.id === draft?.id);
++  const sameEndpoints =
++    !!saved &&
++    !!draft &&
++    (['primary', 'reserve'] as const).every(
++      (key) =>
++        saved[key].length === draft[key].length &&
++        saved[key].every((id, i) => id === draft[key][i]),
++    );
++  const valid =
++    draft &&
++    draft.remark.trim() &&
++    draft.primary.length &&
++    ids.length >= 2 &&
++    ((!draft.enabled && sameEndpoints) || ids.every((id) => byHost.has(id)));
++  const del = mode === 'delete';
++  const dialogs = draft && (
++    <Modal
++      open
++      title={del ? 'Удалить автовыбор?' : draft.id ? 'Изменить автовыбор' : 'Создать автовыбор'}
++      confirmLoading={busy}
++      okText={del ? 'Удалить' : 'Сохранить'}
++      cancelText="Отмена"
++      okButtonProps={{
++        danger: del,
++        disabled: !del && (!valid || query.isError || query.isFetching),
++      }}
++      onCancel={() => set(null)}
++      onOk={() => save(draft, del ? 'remove' : 'save')}
++    >
++      {del ? (
++        <p>{draft.remark} исчезнет при следующем обновлении JSON. Входящие и клиенты сохранятся.</p>
++      ) : (
++        <Form layout="vertical">
++          {mode === 'edit' && (
++            <>
++              <Form.Item label="Название в подписке" required>
++                <Space.Compact block>
++                  <Select
++                    aria-label="Флаг профиля"
++                    style={{ width: 110 }}
++                    popupMatchSelectWidth={230}
++                    showSearch
++                    optionFilterProp="label"
++                    optionLabelProp="value"
++                    value={
++                      draft.remark
++                        .match(prefix)?.[0]
++                        .trim()
++                        .replace(/\uFE0F/g, '') || undefined
++                    }
++                    placeholder="Флаг"
++                    options={symbols}
++                    onChange={(v) =>
++                      set({
++                        ...draft,
++                        remark: (v ? v + ' ' : '') + draft.remark.replace(prefix, ''),
++                      })
++                    }
++                  />
++                  <Input
++                    aria-label="Название профиля"
++                    value={draft.remark}
++                    onChange={(e) => set({ ...draft, remark: e.target.value })}
++                  />
++                </Space.Compact>
++              </Form.Item>
++              <Space wrap>
++                <Form.Item label="Порядок" htmlFor={`${uid}-sort`}>
++                  <InputNumber
++                    id={`${uid}-sort`}
++                    min={1}
++                    precision={0}
++                    value={draft.sortOrder}
++                    onChange={(v) => set({ ...draft, sortOrder: v ?? 1 })}
++                  />
++                </Form.Item>
++                <Form.Item label="Включён" htmlFor={`${uid}-enabled`}>
++                  <Switch
++                    id={`${uid}-enabled`}
++                    checked={draft.enabled}
++                    onChange={(enabled) => set({ ...draft, enabled })}
++                  />
++                </Form.Item>
++              </Space>
++              <Form.Item label="Стратегия" htmlFor={`${uid}-strategy`}>
++                <Select
++                  id={`${uid}-strategy`}
++                  value={draft.strategy ?? 'leastLoad'}
++                  onChange={(strategy: SallyStrategy) => set({ ...draft, strategy })}
++                  options={[
++                    {
++                      value: 'failover',
++                      label: 'Failover — приоритетное переключение (рекомендуется для LTE)',
++                    },
++                    {
++                      value: 'leastLoad',
++                      label: 'leastLoad — динамическая балансировка',
++                    },
++                  ]}
++                />
++              </Form.Item>
++              {pick('primary')}
++              {pick('reserve')}
++              <Alert
++                type={valid ? 'info' : 'warning'}
++                showIcon
++                message={
++                  isFailover(draft)
++                    ? 'Минимум два разных подключения. Основные узлы стабильно распределяются по клиентам (Hysteria2 — в конце основных), резерв включается при отказе всех основных. Проверка каждые 10с.'
++                    : 'Минимум два разных подключения. Для инбаундов с Hosts выбирайте конкретный Host. Резерв используется при недоступности всех основных. Проверки идут в обеих группах.'
++                }
++              />
++            </>
++          )}
++          <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>
++            Назначение группы и формат подписки доступны в разделе «Клиенты».
++          </Typography.Paragraph>
++          {query.isError && <Alert type="error" message="Не удалось загрузить данные" />}
++        </Form>
++      )}
++    </Modal>
++  );
++  return { mixed, rows, mobile, dialogs, create };
++}
+diff --git a/frontend/src/pages/clients/ClientFormModal.tsx b/frontend/src/pages/clients/ClientFormModal.tsx
+index aab3df9..e45c4f1 100644
+--- a/frontend/src/pages/clients/ClientFormModal.tsx
++++ b/frontend/src/pages/clients/ClientFormModal.tsx
+@@ -1,6 +1,9 @@
++import { useGroups } from '@/sally';
++import { getMessage } from '@/utils/messageBus';
+ import { useEffect, useId, useMemo, useRef, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import {
++  Alert,
+   AutoComplete,
+   Button,
+   Col,
+@@ -293,6 +296,23 @@ export default function ClientFormModal({
+   const uid = useId();
+   const [messageApi, messageContextHolder] = message.useMessage();
+   const isEdit = mode === 'edit';
++  const autoGroups = useGroups();
++  const refetchAutoGroups = autoGroups.query.refetch;
++  const [chosen, select] = useState<number[] | null>(null);
++  const [autoJSON, setAutoJSON] = useState<boolean | null>(null);
++  const sallySession = open ? (isEdit ? (client?.email ?? '__edit__') : '__add__') : null;
++  const [seenSallySession, setSeenSallySession] = useState<string | null>(null);
++  if (sallySession !== seenSallySession) {
++    setSeenSallySession(sallySession);
++    select(null);
++    setAutoJSON(null);
++  }
++  useEffect(() => {
++    if (open) void refetchAutoGroups();
++  }, [open, refetchAutoGroups]);
++  const previousJSON = isEdit && autoGroups.autoJson(client?.email ?? '');
++  const useJSON = autoJSON ?? previousJSON;
++  const current = isEdit ? autoGroups.assigned(client?.email ?? '').map((p) => p.id) : [];
+   const minWireguardDeviceLimit = Math.max(1, (client?.wireguardDevices?.length ?? 0) + 1);
+ 
+   const methods = useForm<Values>({ defaultValues: EMPTY });
+@@ -941,7 +961,27 @@ export default function ClientFormModal({
+           { isEdit: false, email: clientPayload.email as string, externalLinks },
+         );
+       }
+-      if (msg?.success) close();
++      if (msg?.success) {
++        if (chosen || autoJSON !== null) {
++          const add = (chosen ?? current).filter((id) => !current.includes(id));
++          const remove = current.filter((id) => !(chosen ?? current).includes(id));
++          const jsonChanged = useJSON !== previousJSON;
++          if (
++            (add.length || remove.length || jsonChanged) &&
++            !(await autoGroups.post('assign', {
++              email: clientPayload.email || client?.email,
++              ...(jsonChanged ? { autoJson: useJSON } : {}),
++              add,
++              remove,
++            }))
++          ) {
++            void getMessage().error(
++              'Клиент сохранён. Не удалось сохранить автовыбор и формат подписки. Откройте карточку повторно.',
++            );
++          }
++        }
++        close();
++      }
+     } finally {
+       setSubmitting(false);
+     }
+@@ -1336,6 +1376,63 @@ export default function ClientFormModal({
+                         />
+                       </Form.Item>
+ 
++                      {autoGroups.query.isError ? (
++                        <Alert
++                          type="error"
++                          message="Не удалось загрузить параметры подписки"
++                          style={{ marginBottom: 16 }}
++                        />
++                      ) : (
++                        <Row gutter={16}>
++                          {autoGroups.profiles.length > 0 && (
++                            <Col xs={24} md={12}>
++                              <Form.Item
++                                label="Автовыбор"
++                                htmlFor={`${uid}-sally-groups`}
++                                extra="Нужны минимум два доступных подключения, включая основное."
++                              >
++                                <Select
++                                  id={`${uid}-sally-groups`}
++                                  mode="multiple"
++                                  tagRender={selectTagRender}
++                                  disabled={!autoGroups.query.isSuccess}
++                                  value={chosen ?? current}
++                                  onChange={select}
++                                  options={autoGroups.profiles.map((p) => ({
++                                    label: p.remark + (p.enabled ? '' : ' (выключен)'),
++                                    value: p.id,
++                                  }))}
++                                  placeholder="Не выбран"
++                                />
++                              </Form.Item>
++                            </Col>
++                          )}
++                          <Col xs={24} md={12}>
++                            <Form.Item
++                              label="Преобразование в JSON"
++                              htmlFor={`${uid}-sally-json`}
++                              extra={
++                                useJSON
++                                  ? 'Happ, INCY и v2rayTun получат JSON по прежней ссылке. Для остальных приложений формат не меняется.'
++                                  : (chosen ?? current).length > 0
++                                    ? 'Автовыбор доступен по отдельной JSON-ссылке. Чтобы отдавать его по обычной ссылке, выберите автопреобразование.'
++                                    : 'Обычная ссылка работает по штатным настройкам панели.'
++                              }
++                            >
++                              <Select
++                                id={`${uid}-sally-json`}
++                                disabled={!autoGroups.query.isSuccess}
++                                value={useJSON}
++                                onChange={setAutoJSON}
++                                options={[
++                                  { value: false, label: 'Выключено (штатная подписка)' },
++                                  { value: true, label: 'Автоматически преобразовывать в JSON' },
++                                ]}
++                              />
++                            </Form.Item>
++                          </Col>
++                        </Row>
++                      )}
+                       <Form.Item>
+                         <Switch
+                           aria-label={t('enable')}
+diff --git a/frontend/src/pages/clients/ClientsPage.tsx b/frontend/src/pages/clients/ClientsPage.tsx
+index 60a74bd..119c83e 100644
+--- a/frontend/src/pages/clients/ClientsPage.tsx
++++ b/frontend/src/pages/clients/ClientsPage.tsx
+@@ -1,3 +1,4 @@
++import { useGroups } from '@/sally';
+ import { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import type { ReactNode } from 'react';
+ import { useLocation, useSearchParams } from 'react-router';
+@@ -580,6 +581,7 @@ export default function ClientsPage() {
+   } = useClientSelection(clientsByEmail);
+ 
+   const onlineSet = useMemo(() => new Set(onlines || []), [onlines]);
++  const groups = useGroups();
+   const inboundsById = useMemo(() => {
+     const out: Record<number, InboundOption> = {};
+     for (const ib of inbounds) out[ib.id] = ib;
+@@ -1306,13 +1308,33 @@ export default function ClientsPage() {
+         onHeaderCell: headerCellFor('inboundIds', inboundsLabel),
+         className: 'client-inbounds-col',
+         render: (_v, record) => {
++          const isJson = groups.autoJson(record.email);
++          const assignedProfiles = groups.assigned(record.email);
+           return (
+-            <ClientInboundChips
+-              ids={record.inboundIds || EMPTY_INBOUND_IDS}
+-              inboundsById={inboundsById}
+-              protocolColors={INBOUND_PROTOCOL_COLORS}
+-              chipLimit={INBOUND_CHIP_LIMIT}
+-            />
++            <>
++              {(isJson || assignedProfiles.length > 0) && (
++                <div className="client-inbound-chips" style={{ marginBottom: 4, flexWrap: 'wrap' }}>
++                  {isJson && (
++                    <Tag color="blue" className="client-inbound-chip">
++                      JSON
++                    </Tag>
++                  )}
++                  {assignedProfiles.map((p) => (
++                    <Tooltip key={p.id} title={p.remark}>
++                      <Tag color={p.enabled ? 'purple' : undefined} className="client-inbound-chip">
++                        {p.remark}
++                      </Tag>
++                    </Tooltip>
++                  ))}
++                </div>
++              )}
++              <ClientInboundChips
++                ids={record.inboundIds || EMPTY_INBOUND_IDS}
++                inboundsById={inboundsById}
++                protocolColors={INBOUND_PROTOCOL_COLORS}
++                chipLimit={INBOUND_CHIP_LIMIT}
++              />
++            </>
+           );
+         },
+       },
+@@ -1417,6 +1439,7 @@ export default function ClientsPage() {
+     onDelete,
+     clientBucket,
+     isOnline,
++    groups,
+     inboundsById,
+     filters,
+     allGroups,
+diff --git a/frontend/src/pages/inbounds/list/InboundList.tsx b/frontend/src/pages/inbounds/list/InboundList.tsx
+index 14f2df3..ee4fa8c 100644
+--- a/frontend/src/pages/inbounds/list/InboundList.tsx
++++ b/frontend/src/pages/inbounds/list/InboundList.tsx
+@@ -1,3 +1,5 @@
++import { useSally } from '@/SallyProfiles';
++import { ThunderboltOutlined } from '@ant-design/icons';
+ import { useCallback, useMemo, useState, type Key } from 'react';
+ import { useLocation, useSearchParams } from 'react-router';
+ import { useTranslation } from 'react-i18next';
+@@ -190,6 +192,8 @@ export default function InboundList({
+     onSwitchEnable,
+   });
+ 
++  const sally = useSally(columns, searchKey, nodeFilter, dbInbounds);
++  const combined = [...sally.rows, ...visibleInbounds];
+   const tableScrollX = useMemo(
+     () => columns.reduce((sum, c) => sum + (typeof c.width === 'number' ? c.width : 0), 0),
+     [columns],
+@@ -240,6 +244,13 @@ export default function InboundList({
+           >
+             {!isMobile && t('pages.inbounds.addInbound')}
+           </Button>
++          <Button
++            aria-label="Создать автовыбор"
++            icon={<ThunderboltOutlined aria-hidden />}
++            onClick={sally.create}
++          >
++            {!isMobile && 'Создать автовыбор'}
++          </Button>
+           <Dropdown trigger={['click']} menu={generalActionsMenu}>
+             <Button
+               type="primary"
+@@ -304,7 +315,8 @@ export default function InboundList({
+     >
+       {isMobile ? (
+         <div className="inbound-cards">
+-          {visibleInbounds.length === 0 ? (
++          {sally.mobile}
++          {combined.length === 0 ? (
+             <div className="card-empty">
+               <ImportOutlined aria-hidden style={{ fontSize: 28, opacity: 0.5 }} />
+               <div>{t('noData')}</div>
+@@ -388,10 +400,11 @@ export default function InboundList({
+         </div>
+       ) : (
+         <Table
+-          columns={columns}
+-          dataSource={visibleInbounds}
++          columns={sally.mixed}
++          dataSource={combined}
+           rowKey={(r) => r.id}
+           rowSelection={{
++            getCheckboxProps: (r) => ({ disabled: r.id < 0 }),
+             selectedRowKeys,
+             onChange: (keys: Key[]) => setSelectedRowKeys(keys as number[]),
+           }}
+@@ -405,7 +418,7 @@ export default function InboundList({
+             setSortState(next);
+             writeInboundSort(next);
+           }}
+-          pagination={paginationFor(visibleInbounds)}
++          pagination={paginationFor(combined)}
+           scroll={{ x: tableScrollX }}
+           size="small"
+           locale={{
+@@ -419,6 +432,7 @@ export default function InboundList({
+         />
+       )}
+ 
++      {sally.dialogs}
+       <InboundStatsModal
+         open={isMobile && !!statsRecord}
+         record={statsRecord}
+diff --git a/frontend/src/sally.ts b/frontend/src/sally.ts
+new file mode 100644
+index 0000000..f71a9b1
+--- /dev/null
++++ b/frontend/src/sally.ts
+@@ -0,0 +1,58 @@
++import { useQuery } from '@tanstack/react-query';
++import { HttpUtil } from '@/utils';
++export type SallyStrategy = 'failover' | 'leastLoad';
++export type Profile = {
++  id: number;
++  remark: string;
++  enabled: boolean;
++  sortOrder: number;
++  strategy?: SallyStrategy;
++  primary: number[];
++  reserve: number[];
++  clients: number[];
++  autoJson?: number[] | null;
++  revision: number;
++};
++type Data = {
++  autoJsonByClient: Record<number, boolean>;
++  profiles: Profile[];
++  hosts: {
++    kind: 'host' | 'inbound';
++    id: number;
++    inboundId: number;
++    remark: string;
++    address: string;
++    port: number;
++  }[];
++  people: { id: number; email: string }[];
++};
++const path = '/panel/api/sub-balancers/sally/';
++export function useGroups() {
++  const query = useQuery({
++    queryKey: ['sallyProfiles'],
++    queryFn: async () => {
++      const r = await HttpUtil.get(path + 'data');
++      if (!r?.success) throw new Error('Не удалось загрузить автовыбор');
++      return r.obj as Data;
++    },
++  });
++  const { profiles = [], hosts = [], people = [] } = query.data ?? {};
++  const post = async (action: string, body: object) => {
++    const result = await HttpUtil.post(path + action, body, {
++      headers: { 'Content-Type': 'application/json' },
++    });
++    await query.refetch();
++    return !!result?.success;
++  };
++  const ids = new Map((people ?? []).map((c) => [c.email, c.id]));
++  return {
++    profiles: profiles ?? [],
++    hosts,
++    people: people ?? [],
++    post,
++    query,
++    autoJson: (email: string) => query.data?.autoJsonByClient?.[ids.get(email) ?? -1] ?? false,
++    assigned: (email: string) =>
++      (profiles ?? []).filter((p) => p.clients.includes(ids.get(email) ?? -1)),
++  };
++}
+diff --git a/internal/database/db.go b/internal/database/db.go
+index 15ff0af..200874e 100644
+--- a/internal/database/db.go
++++ b/internal/database/db.go
+@@ -98,6 +98,8 @@ func allModels() []any {
+ 		&model.NodePendingDepletion{},
+ 		&model.OutboundSubscription{},
+ 		&model.SubBalancer{},
++		&model.SallyProfile{},
++		&model.SallyPreference{},
+ 		&model.TuicTrafficReceipt{},
+ 		&model.XrayTrafficReceipt{},
+ 		&model.ClientTrafficWindow{},
+diff --git a/internal/database/migrate_data.go b/internal/database/migrate_data.go
+index 0204c2a..f78f402 100644
+--- a/internal/database/migrate_data.go
++++ b/internal/database/migrate_data.go
+@@ -66,6 +66,8 @@ func migrationModels() []any {
+ 		&model.NodePendingDepletion{},
+ 		&model.OutboundSubscription{},
+ 		&model.SubBalancer{},
++		&model.SallyProfile{},
++		&model.SallyPreference{},
+ 		&model.TuicTrafficReceipt{},
+ 		&model.XrayTrafficReceipt{},
+ 		&model.ClientTrafficWindow{},
+diff --git a/internal/database/model/sally.go b/internal/database/model/sally.go
+new file mode 100644
+index 0000000..7220cd5
+--- /dev/null
++++ b/internal/database/model/sally.go
+@@ -0,0 +1,24 @@
++package model
++
++// SallyProfile is separate from global subscription balancers. An empty
++// assignment list never grants access. Primary and Reserve keep positive
++// Host IDs for existing profiles and encode direct inbounds as -inboundID.
++// Clients always contains positive client IDs.
++type SallyProfile struct {
++	Id        int    `json:"id" gorm:"primaryKey;autoIncrement"`
++	Remark    string `json:"remark" gorm:"uniqueIndex"`
++	Enabled   bool   `json:"enabled"`
++	SortOrder int    `json:"sortOrder"`
++	Strategy  string `json:"strategy"`
++	Primary   []int  `json:"primary" gorm:"serializer:json"`
++	Reserve   []int  `json:"reserve" gorm:"serializer:json"`
++	Clients   []int  `json:"clients" gorm:"serializer:json"`
++	AutoJSON  []int  `json:"autoJson" gorm:"serializer:json"`
++	Revision  int    `json:"revision"`
++}
++
++// An explicit preference overrides legacy group flags, including when false.
++type SallyPreference struct {
++	ClientId int  `json:"clientId" gorm:"primaryKey;autoIncrement:false"`
++	AutoJSON bool `json:"autoJson"`
++}
+diff --git a/internal/sub/controller.go b/internal/sub/controller.go
+index 0bc5b78..1e868d3 100644
+--- a/internal/sub/controller.go
++++ b/internal/sub/controller.go
+@@ -544,10 +544,12 @@ func (a *SUBController) subs(c *gin.Context) {
+ 		logSubscriptionRoute(userAgent, "html")
+ 		return
+ 	}
++	autoJSON := !loon && (shouldAutoServeJson(a.jsonAutoDetect, a.jsonEnabled, false, userAgent, a.jsonUserAgent) ||
++		(a.jsonEnabled && requestedFormat == "" && sallyAutoJSON(c.Param("subid"), userAgent)))
+ 	format := hwidLinks
+ 	if !loon && shouldAutoServeClash(a.subClashAutoDetect, a.clashEnabled, false, userAgent, a.clashUserAgent) {
+ 		format = hwidClash
+-	} else if !loon && shouldAutoServeJson(a.jsonAutoDetect, a.jsonEnabled, false, userAgent, a.jsonUserAgent) {
++	} else if autoJSON {
+ 		format = hwidJSONArray
+ 	}
+ 	if !a.enforceHwid(c, format) {
+@@ -557,7 +559,7 @@ func (a *SUBController) subs(c *gin.Context) {
+ 		logSubscriptionRoute(userAgent, "clash")
+ 		return
+ 	}
+-	if !loon && shouldAutoServeJson(a.jsonAutoDetect, a.jsonEnabled, false, userAgent, a.jsonUserAgent) && a.serveJsonBody(c, true, "application/json; charset=utf-8", false) {
++	if autoJSON && a.serveJsonBody(c, true, "application/json; charset=utf-8", false) {
+ 		logSubscriptionRoute(userAgent, "json")
+ 		return
+ 	}
+diff --git a/internal/sub/host_sub.go b/internal/sub/host_sub.go
+index b125d3b..f758a1c 100644
+--- a/internal/sub/host_sub.go
++++ b/internal/sub/host_sub.go
+@@ -226,7 +226,8 @@ func hostToExternalProxyMap(h *model.Host, defaultDest string, defaultPort int)
+ 		// Marks this as a host (not a legacy externalProxy) entry so host-only
+ 		// behaviors (e.g. reality SNI/fp override) apply without touching the
+ 		// legacy externalProxy path. Not emitted into output.
+-		"isHost": true,
++		"isHost":      true,
++		"sallyHostID": h.Id,
+ 	}
+ 	sni := h.Sni
+ 	if h.OverrideSniFromAddress {
+diff --git a/internal/sub/json_service.go b/internal/sub/json_service.go
+index f7904c8..328a874 100644
+--- a/internal/sub/json_service.go
++++ b/internal/sub/json_service.go
+@@ -7,6 +7,7 @@ import (
+ 	"maps"
+ 	"slices"
+ 	"sort"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 
+@@ -148,6 +149,11 @@ func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, obs
+ 	entries := make([]subConfigEntry, 0, len(inbounds))
+ 	var ordered []orderedSubEntry[func() subConfigEntry]
+ 	balancers := getEnabledSubBalancers()
++	profiles, sallyEmails := loadSallyProfiles(subId)
++	if len(profiles) > 0 {
++		subReq.sallySources = make(map[*byte]sallySource)
++		subReq.sallyEndpoints = sallyEndpoints(profiles, sallyEmails)
++	}
+ 	balancerInbounds := balancerInboundIds(balancers)
+ 	// Hidden inbounds that a balancer selects: their configs only feed balancer members.
+ 	var hidden []subConfigEntry
+@@ -162,7 +168,7 @@ func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, obs
+ 			if countHiddenClients(clients, seenEmails) {
+ 				hasEnabledClient = true
+ 			}
+-			if !balancerInbounds[inbound.Id] {
++			if !balancerInbounds[inbound.Id] && !subReq.sallyUsesInbound(inbound, clients) {
+ 				continue
+ 			}
+ 			hiddenMember = true
+@@ -251,6 +257,7 @@ func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, obs
+ 	if err := subReq.validateWireguardDevice(); err != nil {
+ 		return "", "", err
+ 	}
++	entries = s.appendSally(entries, hidden, profiles, sallyEmails, subReq.sallySources)
+ 	entries = s.appendBalancerEntries(entries, hidden, balancers)
+ 
+ 	// Inbounds arrive sorted by (sub_sort_index, id); balancers interleave by
+@@ -381,6 +388,11 @@ func (s *SubJsonService) SetObservatoryConfig(cfg string) {
+ // config under its override, with an unsafe timing override discarded.
+ func (s *SubJsonService) balancerObservatory(prefix string, balancer *model.SubBalancer) map[string]any {
+ 	o := service.ResolveSubBalancerObservatory(s.observatory, balancer.Observatory)
++	if balancer.Strategy == "failover" {
++		o.Interval = "10s"
++		o.Sampling = 2
++		o.Timeout = "3s"
++	}
+ 	return map[string]any{
+ 		"subjectSelector": []string{prefix},
+ 		"pingConfig": map[string]any{
+@@ -561,7 +573,20 @@ func leastLoadCosts(balancer *model.SubBalancer, members []balMember) []any {
+ // buildBalancerConfig assembles the balancer profile: members retagged under a
+ // per-balancer prefix, a routing.balancers entry, and (for leastPing/leastLoad) an observatory.
+ func (s *SubJsonService) buildBalancerConfig(balancer *model.SubBalancer, entries []subConfigEntry, entryProxies [][]map[string]any) json_util.RawMessage {
++	return s.buildGroupedConfig(balancer, entries, entryProxies, 0)
++}
++
++func (s *SubJsonService) buildGroupedConfig(balancer *model.SubBalancer, entries []subConfigEntry, entryProxies [][]map[string]any, primary int) json_util.RawMessage {
+ 	prefix := fmt.Sprintf("bal-%d-", balancer.Id)
++	tagWidth := 3
++	if balancer.Strategy == "failover" {
++		total := 0
++		for _, proxies := range entryProxies {
++			total += len(proxies)
++		}
++		// Xray treats selectors as prefixes, so member numbers must have equal width.
++		tagWidth = max(tagWidth, len(strconv.Itoa(total)))
++	}
+ 	usedTags := make(map[string]bool)
+ 	// Next suffix to try per base: tags are only ever added, so every lower one
+ 	// is taken and resuming there keeps a node-sized member list linear.
+@@ -578,15 +603,28 @@ func (s *SubJsonService) buildBalancerConfig(balancer *model.SubBalancer, entrie
+ 			continue
+ 		}
+ 		for _, outbound := range entryProxies[i] {
+-			protocol, _ := outbound["protocol"].(string)
+-			base := prefix + balancerMemberSuffix(protocol)
+-			tag := base
+-			suffix := max(nextSuffix[base], 2)
+-			for ; usedTags[tag]; suffix++ {
+-				tag = fmt.Sprintf("%s-%d", base, suffix)
++			var tag string
++			if primary > 0 {
++				group := "main-"
++				if len(proxies) >= primary {
++					group = "backup-"
++				}
++				if balancer.Strategy == "failover" {
++					tag = fmt.Sprintf("%s%s%0*d", prefix, group, tagWidth, len(proxies)+1)
++				} else {
++					tag = fmt.Sprintf("%s%s%d", prefix, group, len(proxies)+1)
++				}
++			} else {
++				protocol, _ := outbound["protocol"].(string)
++				base := prefix + balancerMemberSuffix(protocol)
++				tag = base
++				suffix := max(nextSuffix[base], 2)
++				for ; usedTags[tag]; suffix++ {
++					tag = fmt.Sprintf("%s-%d", base, suffix)
++				}
++				nextSuffix[base] = suffix
++				usedTags[tag] = true
+ 			}
+-			nextSuffix[base] = suffix
+-			usedTags[tag] = true
+ 			member := maps.Clone(outbound)
+ 			member["tag"] = tag
+ 			if raw, err := json.MarshalIndent(member, "", "  "); err == nil {
+@@ -629,8 +667,12 @@ func (s *SubJsonService) buildBalancerConfig(balancer *model.SubBalancer, entrie
+ 		rules = append(rules, ruleMap)
+ 	}
+ 	routing["rules"] = rules
+-	isObservatory := balancer.Strategy == "leastPing" || balancer.Strategy == "leastLoad"
+-	strategyEntry := map[string]any{"type": balancer.Strategy}
++	isObservatory := balancer.Strategy == "leastPing" || balancer.Strategy == "leastLoad" || balancer.Strategy == "failover"
++	strategyType := balancer.Strategy
++	if strategyType == "failover" {
++		strategyType = "leastLoad"
++	}
++	strategyEntry := map[string]any{"type": strategyType}
+ 	if costs := leastLoadCosts(balancer, members); costs != nil {
+ 		strategyEntry["settings"] = map[string]any{"costs": costs}
+ 	}
+@@ -645,6 +687,15 @@ func (s *SubJsonService) buildBalancerConfig(balancer *model.SubBalancer, entrie
+ 		balancerEntry["fallbackTag"] = firstTag
+ 	}
+ 	routing["balancers"] = []any{balancerEntry}
++	if balancer.Strategy == "failover" && len(members) >= 2 {
++		tags := make([]string, len(members))
++		for i, m := range members {
++			tags[i] = m.tag
++		}
++		outbounds = applySallyFailover(tags, routing, rules, outbounds)
++	} else if primary > 0 && primary < len(proxies) {
++		outbounds = addSallyReserve(prefix, balancerEntry, routing, rules, outbounds)
++	}
+ 
+ 	newConfigJson := make(map[string]any, len(template)+2)
+ 	maps.Copy(newConfigJson, template)
+@@ -797,6 +848,10 @@ func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, c
+ 			continue
+ 		}
+ 
++		var proxy json_util.RawMessage
++		if len(newOutbounds) > 0 {
++			proxy = newOutbounds[0]
++		}
+ 		newOutbounds = append(newOutbounds, s.defaultOutbounds...)
+ 		newConfigJson := make(map[string]any)
+ 		maps.Copy(newConfigJson, s.bakedTemplate())
+@@ -811,6 +866,17 @@ func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, c
+ 		}
+ 
+ 		newConfig, _ := json.MarshalIndent(newConfigJson, "", "  ")
++		if len(newConfig) > 0 && len(proxy) > 0 && client.Enable {
++			endpoint := 0
++			if !hasExternalProxy {
++				endpoint = -inbound.Id
++			} else if id, _ := extPrxy["sallyHostID"].(float64); id > 0 && isHostEndpoint(extPrxy) {
++				endpoint = int(id)
++			}
++			if subReq.sallyEndpoints[client.Email][endpoint] {
++				subReq.sallySources[&newConfig[0]] = sallySource{endpoint, client.Email, proxy}
++			}
++		}
+ 		newJsonArray = append(newJsonArray, newConfig)
+ 	}
+ 
+diff --git a/internal/sub/sally.go b/internal/sub/sally.go
+new file mode 100644
+index 0000000..9f109c4
+--- /dev/null
++++ b/internal/sub/sally.go
+@@ -0,0 +1,299 @@
++package sub
++
++import (
++	"encoding/json"
++	"fmt"
++	"github.com/mhsanaei/3x-ui/v3/internal/database"
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
++	"slices"
++	"strings"
++)
++
++// Keep identity on the request, never inside a published document. Documents
++// retain their backing arrays through native ordering and budget checks.
++type sallySource struct {
++	endpoint int
++	email    string
++	proxy    json_util.RawMessage
++}
++
++func sallyJSONAgent(ua string) bool {
++	ua = strings.ToLower(strings.TrimSpace(ua))
++	for _, app := range []string{"happ", "incy", "v2raytun"} {
++		if ua == app || strings.HasPrefix(ua, app+"/") || strings.HasPrefix(ua, app+" ") {
++			return true
++		}
++	}
++	return false
++}
++
++// Only an explicit opt-in can change the normal links endpoint. Shared
++// subscription IDs are left alone, even if one of the clients opts in.
++func sallyAutoJSON(subID, ua string) bool {
++	if !sallyJSONAgent(ua) {
++		return false
++	}
++	db := database.GetDB()
++	if db == nil || subID == "" {
++		return false
++	}
++	var clients []model.ClientRecord
++	if db.Select("id,enable").Where("sub_id = ?", subID).Limit(2).Find(&clients).Error != nil || len(clients) != 1 || !clients[0].Enable {
++		return false
++	}
++	var pref model.SallyPreference
++	q := db.Where("client_id = ?", clients[0].Id).Limit(1).Find(&pref)
++	if q.Error != nil {
++		return false
++	}
++	if q.RowsAffected > 0 {
++		return pref.AutoJSON
++	}
++	ps, emails := loadSallyProfiles(subID)
++	if len(emails) != 1 || len(ps) == 0 {
++		return false
++	}
++	for _, id := range emails {
++		for _, p := range ps {
++			if slices.Contains(p.Clients, id) && slices.Contains(p.AutoJSON, id) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func loadSallyProfiles(subID string) ([]model.SallyProfile, map[string]int) {
++	db := database.GetDB()
++	if db == nil || subID == "" {
++		return nil, nil
++	}
++	var profiles []model.SallyProfile
++	if db.Where("enabled = ?", true).Find(&profiles).Error != nil || len(profiles) == 0 {
++		return nil, nil
++	}
++	var clients []model.ClientRecord
++	if db.Select("id,email,enable").Where("sub_id = ?", subID).Find(&clients).Error != nil {
++		return nil, nil
++	}
++	emails := map[string]int{}
++	for _, c := range clients {
++		if c.Enable {
++			emails[c.Email] = c.Id
++		} else {
++			emails[c.Email] = 0
++		}
++	}
++	return slices.DeleteFunc(profiles, func(p model.SallyProfile) bool {
++		for _, id := range emails {
++			if slices.Contains(p.Clients, id) {
++				return false
++			}
++		}
++		return true
++	}), emails
++}
++
++// Index only the endpoints the profiles actually select for this subscription.
++func sallyEndpoints(profiles []model.SallyProfile, emails map[string]int) map[string]map[int]bool {
++	byID := make(map[int]string, len(emails))
++	for email, id := range emails {
++		if id > 0 {
++			byID[id] = email
++		}
++	}
++	selected := make(map[string]map[int]bool)
++	for _, profile := range profiles {
++		ids := slices.Concat(profile.Primary, profile.Reserve)
++		for _, id := range profile.Clients {
++			email, ok := byID[id]
++			if !ok {
++				continue
++			}
++			if selected[email] == nil {
++				selected[email] = make(map[int]bool)
++			}
++			for _, endpoint := range ids {
++				selected[email][endpoint] = true
++			}
++		}
++	}
++	return selected
++}
++
++func (s *SubService) sallyUsesInbound(inbound *model.Inbound, clients []model.Client) bool {
++	for _, client := range clients {
++		selected := s.sallyEndpoints[client.Email]
++		if !client.Enable || len(selected) == 0 {
++			continue
++		}
++		if selected[-inbound.Id] {
++			return true
++		}
++		for _, host := range s.hostsForInbound(inbound) {
++			if selected[host.Id] && !host.IsDisabled && !slices.Contains(host.ExcludeFromSubTypes, "json") {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func (s *SubJsonService) appendSally(entries, hidden []subConfigEntry, profiles []model.SallyProfile, emails map[string]int, sources map[*byte]sallySource) []subConfigEntry {
++	if len(profiles) == 0 {
++		return entries
++	}
++	byClient := map[int]map[int][]map[string]any{}
++	for _, entry := range append(slices.Clip(entries), hidden...) {
++		if entry.kind != 0 {
++			continue
++		}
++		for _, doc := range entry.configs {
++			if len(doc) == 0 {
++				continue
++			}
++			source, ok := sources[&doc[0]]
++			id := emails[source.email]
++			if !ok || id == 0 {
++				continue
++			}
++			var proxy map[string]any
++			if json.Unmarshal(source.proxy, &proxy) != nil || proxy["tag"] != "proxy" {
++				continue
++			}
++			if byClient[id] == nil {
++				byClient[id] = map[int][]map[string]any{}
++			}
++			byClient[id][source.endpoint] = append(byClient[id][source.endpoint], proxy)
++		}
++	}
++	for _, p := range profiles {
++		for _, id := range p.Clients {
++			hosts := byClient[id]
++			if len(hosts) < 2 {
++				continue
++			}
++			collect := func(ids []int) [][]map[string]any {
++				var groups [][]map[string]any
++				for _, h := range ids {
++					if variants := hosts[h]; len(variants) > 0 {
++						groups = append(groups, variants)
++					}
++				}
++				return groups
++			}
++			primary, reserve := collect(p.Primary), collect(p.Reserve)
++			// Several addresses can belong to one selected Host.
++			if len(primary) == 0 || len(primary)+len(reserve) < 2 {
++				continue
++			}
++			strategy := "leastLoad"
++			if p.Strategy == "failover" {
++				strategy = "failover"
++				primary = sallyOrderPrimary(primary, p.Id, id)
++			}
++			primaryList := slices.Concat(primary...)
++			ordered := append(primaryList, slices.Concat(reserve...)...)
++			b := &model.SubBalancer{Id: p.Id, Remark: p.Remark, Strategy: strategy, InboundIds: []int{1}}
++			doc := s.buildGroupedConfig(b, []subConfigEntry{{id: 1}}, [][]map[string]any{ordered}, len(primaryList))
++			if len(doc) > 0 {
++				entries = append(entries, subConfigEntry{sortIndex: p.SortOrder, kind: -1, id: p.Id, configs: []json_util.RawMessage{doc}})
++			}
++			break
++		}
++	}
++	return entries
++}
++
++func sallyIsUDPProtocol(proxy map[string]any) bool {
++	proto, _ := proxy["protocol"].(string)
++	switch strings.ToLower(strings.TrimSpace(proto)) {
++	case "hysteria", "hysteria2", "tuic", "wireguard", "masque":
++		return true
++	default:
++		return false
++	}
++}
++
++// sallyOrderPrimary rotates primary groups without splitting a Host's addresses.
++// The order is stable per (profileID, clientID) across subscription
++// refreshes, while placing UDP protocols (such as Hysteria2) at the end of
++// Primary before Reserve cascades.
++func sallyOrderPrimary(primary [][]map[string]any, profileID, clientID int) [][]map[string]any {
++	nonUDP := make([][]map[string]any, 0, len(primary))
++	udp := make([][]map[string]any, 0, len(primary))
++	for _, variants := range primary {
++		if sallyIsUDPProtocol(variants[0]) {
++			udp = append(udp, variants)
++		} else {
++			nonUDP = append(nonUDP, variants)
++		}
++	}
++	if len(nonUDP) > 1 {
++		offset := (profileID*31 + clientID) % len(nonUDP)
++		if offset < 0 {
++			offset += len(nonUDP)
++		}
++		if offset > 0 {
++			nonUDP = append(slices.Clone(nonUDP[offset:]), nonUDP[:offset]...)
++		}
++	}
++	return append(nonUDP, udp...)
++}
++
++// Xray fallbackTag names one outbound. Loop back through a dedicated
++// inbound tag to select a second pool. Never fall through to direct.
++func addSallyReserve(prefix string, main, routing map[string]any, rules []any, outs []json_util.RawMessage) []json_util.RawMessage {
++	main["selector"] = []string{prefix + "main-"}
++	main["fallbackTag"] = "sally-retry"
++	reserve := map[string]any{"tag": "sally-reserve", "selector": []string{prefix + "backup-"}, "strategy": map[string]string{"type": "leastLoad"}, "fallbackTag": "sally-stop"}
++	routing["balancers"] = []any{main, reserve}
++	routing["rules"] = append([]any{map[string]any{"type": "field", "inboundTag": []string{"sally-retry-in"}, "balancerTag": "sally-reserve"}}, rules...)
++	return append(outs, json_util.RawMessage(`{"tag":"sally-retry","protocol":"loopback","settings":{"inboundTag":"sally-retry-in"}}`), json_util.RawMessage(`{"tag":"sally-stop","protocol":"blackhole"}`))
++}
++
++// applySallyFailover chains single-member leastLoad balancers via loopback
++// outbounds so Xray keeps traffic on the first healthy proxy in priority order
++// instead of flapping across healthy nodes on latency jitter.
++func applySallyFailover(tags []string, routing map[string]any, rules []any, outs []json_util.RawMessage) []json_util.RawMessage {
++	balancers := make([]any, 0, len(tags))
++	retryRules := make([]any, 0, len(tags)-1)
++	extraOuts := make([]json_util.RawMessage, 0, len(tags))
++	for i, tag := range tags {
++		balTag := subBalancerTag
++		if i > 0 {
++			balTag = fmt.Sprintf("sally-pick-%d", i)
++		}
++		fallback := "sally-stop"
++		if i+1 < len(tags) {
++			fallback = fmt.Sprintf("sally-retry-%d", i+1)
++			inTag := fmt.Sprintf("sally-retry-in-%d", i+1)
++			retryRules = append(retryRules, map[string]any{
++				"type":        "field",
++				"inboundTag":  []string{inTag},
++				"balancerTag": fmt.Sprintf("sally-pick-%d", i+1),
++			})
++			extraOuts = append(extraOuts, json_util.RawMessage(fmt.Sprintf(
++				`{"tag":%q,"protocol":"loopback","settings":{"inboundTag":%q}}`,
++				fallback, inTag,
++			)))
++		}
++		balancers = append(balancers, map[string]any{
++			"tag":      balTag,
++			"selector": []string{tag},
++			"strategy": map[string]any{
++				"type": "leastLoad",
++				"settings": map[string]any{
++					"expected":  1,
++					"tolerance": 0.4,
++				},
++			},
++			"fallbackTag": fallback,
++		})
++	}
++	extraOuts = append(extraOuts, json_util.RawMessage(`{"tag":"sally-stop","protocol":"blackhole"}`))
++	routing["balancers"] = balancers
++	routing["rules"] = append(retryRules, rules...)
++	return append(outs, extraOuts...)
++}
+diff --git a/internal/sub/sally_test.go b/internal/sub/sally_test.go
+new file mode 100644
+index 0000000..e3c4c27
+--- /dev/null
++++ b/internal/sub/sally_test.go
+@@ -0,0 +1,325 @@
++package sub
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/database"
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
++)
++
++func TestSallyJSONAgent(t *testing.T) {
++	for ua, want := range map[string]bool{"Happ/4.13": true, "INCY/4": true, "v2rayTun/android": true, "HiddifyNext/5": false, "Mozilla/5.0": false, "HappOther": false, "": false} {
++		if sallyJSONAgent(ua) != want {
++			t.Error(ua)
++		}
++	}
++}
++
++func TestSallyHostPools(t *testing.T) {
++	s := NewSubJsonService("", "", "", "", &SubService{})
++	sources := map[*byte]sallySource{}
++	var docs []json_util.RawMessage
++	for i, email := range []string{"a", "a", "a", "b"} {
++		doc := json_util.RawMessage(`{"outbounds":[{"tag":"proxy","protocol":"vless"}]}`)
++		sources[&doc[0]] = sallySource{i + 1, email, json_util.RawMessage("{\"tag\":\"proxy\",\"protocol\":\"vless\"}")}
++		docs = append(docs, doc)
++	}
++	p := model.SallyProfile{Id: 7, Primary: []int{1}, Reserve: []int{2, 3, 4}, Clients: []int{1}}
++	render := func() []subConfigEntry {
++		return s.appendSally(nil, []subConfigEntry{{id: 1, configs: docs}}, []model.SallyProfile{p}, map[string]int{"a": 1, "b": 2}, sources)
++	}
++	entries := render()
++	if len(entries) != 1 {
++		t.Fatal("missing assigned profile")
++	}
++	var doc struct {
++		Outbounds []struct{ Tag string }
++		Routing   struct {
++			Balancers []struct {
++				FallbackTag string
++				Strategy    struct{ Type string }
++			}
++		}
++	}
++	if err := json.Unmarshal(entries[0].configs[0], &doc); err != nil {
++		t.Fatal(err)
++	}
++	b := doc.Routing.Balancers
++	if len(b) != 2 || b[0].Strategy.Type != "leastLoad" || b[1].Strategy.Type != "leastLoad" || b[0].FallbackTag != "sally-retry" || b[1].FallbackTag != "sally-stop" {
++		t.Fatal(b)
++	}
++	if len(doc.Outbounds) != 3+len(s.defaultOutbounds)+2 || doc.Outbounds[0].Tag != "bal-7-main-1" || doc.Outbounds[2].Tag != "bal-7-backup-3" {
++		t.Fatal(doc.Outbounds)
++	}
++	// Host 2 and direct inbound 2 must never overwrite each other.
++	source := sources[&docs[0][0]]
++	source.endpoint = -2
++	sources[&docs[0][0]] = source
++	p.Primary = []int{-2, 2}
++	p.Reserve = []int{3}
++	mixed := render()
++	if len(mixed) != 1 {
++		t.Fatal("missing mixed profile")
++	}
++	if err := json.Unmarshal(mixed[0].configs[0], &doc); err != nil {
++		t.Fatal(err)
++	}
++	if doc.Outbounds[1].Tag != "bal-7-main-2" || doc.Outbounds[2].Tag != "bal-7-backup-3" {
++		t.Fatal("incorrect mixed pools")
++	}
++	p.Primary = []int{-2}
++	p.Reserve = []int{-3}
++	if len(render()) != 0 {
++		t.Fatal("Host 3 used as direct inbound 3")
++	}
++	p.Reserve = []int{2, 3, 4}
++	p.Clients = []int{2}
++	if len(render()) > 0 {
++		t.Fatal("mixed identities")
++	}
++	p.Clients = nil
++	if len(render()) > 0 {
++		t.Fatal("unassigned profile emitted")
++	}
++	p.Clients = []int{1}
++	p.Primary = []int{4}
++	if len(render()) > 0 {
++		t.Fatal("reserve-only profile emitted")
++	}
++}
++
++func TestSallyFailoverChainAndOrdering(t *testing.T) {
++	s := NewSubJsonService("", "", "", "", &SubService{})
++	buildDocs := func(email string) ([]json_util.RawMessage, map[*byte]sallySource) {
++		sources := map[*byte]sallySource{}
++		specs := []struct {
++			id    int
++			proto string
++			addr  string
++		}{
++			{1, "vless", "de.example"},
++			{2, "hysteria", "fi-hy2.example"},
++			{3, "vless", "nl.example"},
++			{4, "vless", "fi.example"},
++			{5, "vless", "res-de.example"},
++			{6, "vless", "res-nl.example"},
++		}
++		var docs []json_util.RawMessage
++		for _, sp := range specs {
++			proxy, err := json.Marshal(map[string]any{
++				"tag": "proxy", "protocol": sp.proto,
++				"settings": map[string]any{"address": sp.addr},
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			doc := json_util.RawMessage("{}")
++			sources[&doc[0]] = sallySource{sp.id, email, proxy}
++			docs = append(docs, doc)
++		}
++		return docs, sources
++	}
++
++	renderFor := func(clientID int, reserve []int) map[string]any {
++		docs, sources := buildDocs("user")
++		p := model.SallyProfile{
++			Id:       9,
++			Remark:   "⚡ Автовыбор LTE",
++			Strategy: "failover",
++			Primary:  []int{1, 2, 3, 4},
++			Reserve:  reserve,
++			Clients:  []int{clientID},
++		}
++		entries := s.appendSally(nil, []subConfigEntry{{id: 1, configs: docs}}, []model.SallyProfile{p}, map[string]int{"user": clientID}, sources)
++		if len(entries) != 1 {
++			t.Fatalf("expected 1 entry for client %d, got %d", clientID, len(entries))
++		}
++		var parsed map[string]any
++		if err := json.Unmarshal(entries[0].configs[0], &parsed); err != nil {
++			t.Fatal(err)
++		}
++		return parsed
++	}
++
++	// Deterministic rotation across clients while keeping Hysteria2 at end of Primary and Reserve last.
++	firstAddrs := map[string]bool{}
++	for _, cid := range []int{1, 2, 3} {
++		doc1 := renderFor(cid, []int{5, 6})
++		doc2 := renderFor(cid, []int{5, 6})
++		outs1 := doc1["outbounds"].([]any)
++		outs2 := doc2["outbounds"].([]any)
++
++		var addrs1, addrs2 []string
++		for i := 0; i < 6; i++ {
++			o1 := outs1[i].(map[string]any)
++			o2 := outs2[i].(map[string]any)
++			addrs1 = append(addrs1, o1["settings"].(map[string]any)["address"].(string))
++			addrs2 = append(addrs2, o2["settings"].(map[string]any)["address"].(string))
++		}
++		for i := range addrs1 {
++			if addrs1[i] != addrs2[i] {
++				t.Fatalf("client %d order not deterministic: %v vs %v", cid, addrs1, addrs2)
++			}
++		}
++		firstAddrs[addrs1[0]] = true
++		if addrs1[3] != "fi-hy2.example" {
++			t.Fatalf("expected hysteria at end of primary (index 3), got %v", addrs1)
++		}
++		if addrs1[4] != "res-de.example" || addrs1[5] != "res-nl.example" {
++			t.Fatalf("expected reserve strictly after primary, got %v", addrs1)
++		}
++	}
++	if len(firstAddrs) != 3 {
++		t.Fatalf("expected 3 clients to rotate across all 3 non-UDP primaries, got %v", firstAddrs)
++	}
++
++	// Validate full chain structure, observatory timings, and loopback rules.
++	doc := renderFor(1, []int{5, 6})
++	obs := doc["burstObservatory"].(map[string]any)
++	ping := obs["pingConfig"].(map[string]any)
++	if ping["interval"] != "10s" || ping["timeout"] != "3s" || int(ping["sampling"].(float64)) != 2 {
++		t.Fatalf("unexpected failover observatory pingConfig: %v", ping)
++	}
++	routing := doc["routing"].(map[string]any)
++	bals := routing["balancers"].([]any)
++	if len(bals) != 6 {
++		t.Fatalf("expected 6 chained balancers, got %d", len(bals))
++	}
++	wantTags := []string{"bal-9-main-001", "bal-9-main-002", "bal-9-main-003", "bal-9-main-004", "bal-9-backup-005", "bal-9-backup-006"}
++	for i, raw := range bals {
++		b := raw.(map[string]any)
++		wantBalTag := "balancer"
++		if i > 0 {
++			wantBalTag = "sally-pick-" + string(rune('0'+i))
++		}
++		if b["tag"] != wantBalTag {
++			t.Fatalf("balancer %d tag=%v want %s", i, b["tag"], wantBalTag)
++		}
++		sel := b["selector"].([]any)
++		if len(sel) != 1 || sel[0] != wantTags[i] {
++			t.Fatalf("balancer %d selector=%v want [%s]", i, sel, wantTags[i])
++		}
++		strat := b["strategy"].(map[string]any)
++		settings := strat["settings"].(map[string]any)
++		if strat["type"] != "leastLoad" || int(settings["expected"].(float64)) != 1 || settings["tolerance"].(float64) != 0.4 {
++			t.Fatalf("balancer %d unexpected strategy: %v", i, strat)
++		}
++		wantFallback := "sally-stop"
++		if i+1 < len(bals) {
++			wantFallback = "sally-retry-" + string(rune('0'+i+1))
++		}
++		if b["fallbackTag"] != wantFallback {
++			t.Fatalf("balancer %d fallbackTag=%v want %s", i, b["fallbackTag"], wantFallback)
++		}
++	}
++	rules := routing["rules"].([]any)
++	if len(rules) < 5 {
++		t.Fatalf("expected retry rules prepended, got %d rules", len(rules))
++	}
++	r0 := rules[0].(map[string]any)
++	if r0["balancerTag"] != "sally-pick-1" {
++		t.Fatalf("expected first rule to route retry-1 to sally-pick-1, got %v", r0)
++	}
++
++	// Primary-only failover (no reserve) must still build a valid chain.
++	primaryOnly := renderFor(1, nil)
++	poBals := primaryOnly["routing"].(map[string]any)["balancers"].([]any)
++	if len(poBals) != 4 {
++		t.Fatalf("expected 4 balancers for primary-only failover, got %d", len(poBals))
++	}
++	if poBals[3].(map[string]any)["fallbackTag"] != "sally-stop" {
++		t.Fatalf("expected last primary-only balancer fallback sally-stop, got %v", poBals[3])
++	}
++}
++
++func TestSallyCIDRHostKeepsAllAddressesButCountsAsOneHost(t *testing.T) {
++	seedSubDB(t)
++	db := database.GetDB()
++	inbound := seedSubInbound(t, "sally-cidr", "cidr", 13451, 1, `{"network":"tcp","security":"none"}`)
++	if err := db.Model(inbound).Update("exclude_from_sub", true).Error; err != nil {
++		t.Fatal(err)
++	}
++	first := seedHost(t, &model.Host{InboundId: inbound.Id, Address: "192.0.2.0/28", RandomCount: 2})
++	reserve := seedHost(t, &model.Host{InboundId: inbound.Id, Address: "198.51.100.40"})
++	var client model.ClientRecord
++	if err := db.Where("sub_id = ?", "sally-cidr").First(&client).Error; err != nil {
++		t.Fatal(err)
++	}
++	profile := model.SallyProfile{
++		Id: 7, Remark: "CIDR Failover", Strategy: "failover", Enabled: true,
++		Primary: []int{first.Id}, Reserve: []int{reserve.Id}, Clients: []int{client.Id},
++	}
++	if err := db.Create(&profile).Error; err != nil {
++		t.Fatal(err)
++	}
++	svc := NewSubJsonService("", "", "", "", NewSubService(""))
++	body, _, err := svc.GetJson("sally-cidr", "example.invalid", true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var docs []struct {
++		Remarks   string
++		Outbounds []struct {
++			Tag      string
++			Settings struct {
++				Address string
++			}
++		}
++	}
++	if err := json.Unmarshal([]byte(body), &docs); err != nil {
++		t.Fatal(err)
++	}
++	if len(docs) != 1 || docs[0].Remarks != profile.Remark || len(docs[0].Outbounds) < 3 {
++		t.Fatalf("expected one Sally profile with two primary addresses and a reserve, got %s", body)
++	}
++	outs := docs[0].Outbounds
++	for i, tag := range []string{"bal-7-main-001", "bal-7-main-002", "bal-7-backup-003"} {
++		if outs[i].Tag != tag || outs[i].Settings.Address == "" {
++			t.Fatalf("outbounds[%d] = %+v, want %s and a VLESS endpoint", i, outs[i], tag)
++		}
++	}
++	firstIP, secondIP := outs[0].Settings.Address, outs[1].Settings.Address
++	if firstIP == secondIP || !strings.HasPrefix(firstIP, "192.0.2.") || !strings.HasPrefix(secondIP, "192.0.2.") ||
++		outs[2].Settings.Address != reserve.Address {
++		t.Fatalf("unexpected primary or reserve addresses: %+v", outs[:3])
++	}
++
++	if err := db.Model(reserve).Update("is_disabled", true).Error; err != nil {
++		t.Fatal(err)
++	}
++	body, _, err = svc.GetJson("sally-cidr", "example.invalid", true)
++	if err != nil || strings.Contains(body, profile.Remark) {
++		t.Fatalf("one logical Host must not qualify on its own: %v, %s", err, body)
++	}
++}
++
++func TestSallyHiddenInboundSelection(t *testing.T) {
++	client := model.Client{Email: "alice", Enable: true}
++	inbound := model.Inbound{Id: 10, ExcludeFromSub: true}
++	host := &model.Host{Id: 15, InboundId: inbound.Id}
++	sub := &SubService{
++		hostsLoaded:    map[int]bool{inbound.Id: true},
++		hostsByInbound: map[int][]*model.Host{inbound.Id: {host}},
++	}
++	for _, tc := range []struct {
++		name    string
++		primary []int
++		reserve []int
++		want    bool
++	}{
++		{name: "unrelated", primary: []int{-11}},
++		{name: "direct", primary: []int{-10}, want: true},
++		{name: "host", reserve: []int{15}, want: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			profiles := []model.SallyProfile{{Clients: []int{1}, Primary: tc.primary, Reserve: tc.reserve}}
++			sub.sallyEndpoints = sallyEndpoints(profiles, map[string]int{"alice": 1})
++			if got := sub.sallyUsesInbound(&inbound, []model.Client{client}); got != tc.want {
++				t.Fatalf("sallyUsesInbound = %v, want %v", got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/internal/sub/service.go b/internal/sub/service.go
+index 417cf51..bfddd17 100644
+--- a/internal/sub/service.go
++++ b/internal/sub/service.go
+@@ -38,6 +38,8 @@ var salamanderWarningSeen sync.Map
+ 
+ // SubService provides business logic for generating subscription links and managing subscription data.
+ type SubService struct {
++	sallySources            map[*byte]sallySource
++	sallyEndpoints          map[string]map[int]bool
+ 	address                 string
+ 	configuredPublicHost    string
+ 	remarkTemplate          string
+@@ -185,6 +187,8 @@ func (s *SubService) PrepareForRequest(host string) {
+ 	s.hostsLoaded = nil
+ 	s.hostGroupOrders = nil
+ 	s.sharedGroupSni = nil
++	s.sallySources = nil
++	s.sallyEndpoints = nil
+ 	s.clientGroupIDsByName = nil
+ 	s.hostGroupsByClientGroup = nil
+ 	s.clientGroupIndexLoaded = false
+diff --git a/internal/web/controller/client.go b/internal/web/controller/client.go
+index 762fb7e..219f1b8 100644
+--- a/internal/web/controller/client.go
++++ b/internal/web/controller/client.go
+@@ -77,6 +77,7 @@ func (a *ClientController) initRouter(g *gin.RouterGroup) {
+ 	g.POST("/renewalPreview", a.renewalPreview)
+ 	g.POST("/update", a.update)
+ 	g.POST("/update/:email", a.update)
++	g.POST("/sally-rotate-sub-id", a.rotateSallySubID)
+ 	g.POST("/del", a.delete)
+ 	g.DELETE("/del", a.delete)
+ 	g.POST("/del/:email", a.delete)
+@@ -390,6 +391,33 @@ func (a *ClientController) update(c *gin.Context) {
+ 	})
+ }
+ 
++func (a *ClientController) rotateSallySubID(c *gin.Context) {
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
++	var req struct {
++		Email            string `json:"email"`
++		ExpectedIdentity string `json:"expectedIdentity"`
++		SubID            string `json:"subId"`
++	}
++	if err := c.ShouldBindJSON(&req); err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	clientSvc := a.clientService.TrackNodeApplies()
++	clientSvc.WriteOrigin = service.ClientWriteOriginLocalOperator
++	restart, err := clientSvc.RotateSubIDByEmail(&a.inboundService, req.Email, req.ExpectedIdentity, req.SubID)
++	if restart {
++		a.xrayService.SetToNeedRestart()
++	}
++	if restart || err == nil {
++		notifyClientsChanged()
++	}
++	if errors.Is(err, service.ErrClientIdentityChanged) {
++		pureJsonMsg(c, http.StatusConflict, false, err.Error())
++		return
++	}
++	jsonObj(c, clientSvc.NodeApplyResponse(), err)
++}
++
+ func (a *ClientController) delete(c *gin.Context) {
+ 	email, ok := clientEmailParam(c)
+ 	if !ok {
+diff --git a/internal/web/controller/sally.go b/internal/web/controller/sally.go
+new file mode 100644
+index 0000000..186f8fa
+--- /dev/null
++++ b/internal/web/controller/sally.go
+@@ -0,0 +1,340 @@
++package controller
++
++import (
++	"encoding/json"
++	"errors"
++	"github.com/gin-gonic/gin"
++	"github.com/mhsanaei/3x-ui/v3/internal/database"
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++	"slices"
++	"strings"
++)
++
++var errSallyChanged = errors.New("Данные изменились. Обновите страницу")
++
++type sallyHost struct {
++	Kind      string `json:"kind"`
++	Id        int    `json:"id"`
++	InboundId int    `json:"inboundId"`
++	Remark    string `json:"remark"`
++	Address   string `json:"address"`
++	Port      int    `json:"port"`
++}
++
++func sallyHosts(db *gorm.DB) ([]sallyHost, error) {
++	var inbounds []model.Inbound
++	if err := db.Select("id,remark,port,protocol,stream_settings").Where("enable = ? AND protocol IN ?", true, []string{"vless", "vmess", "trojan", "shadowsocks", "hysteria", "wireguard", "masque"}).Order("sub_sort_index,id").Find(&inbounds).Error; err != nil {
++		return nil, err
++	}
++	enabled := map[int]bool{}
++	for _, ib := range inbounds {
++		enabled[ib.Id] = true
++	}
++	var hosts []model.Host
++	err := db.Where("is_disabled = ?", false).Order("inbound_id,sort_order,id").Find(&hosts).Error
++	if err != nil {
++		return nil, err
++	}
++	rows := []sallyHost{}
++	covered := map[int]bool{}
++	for _, h := range hosts {
++		covered[h.InboundId] = true
++		if enabled[h.InboundId] && !slices.Contains(h.ExcludeFromSubTypes, "json") {
++			rows = append(rows, sallyHost{"host", h.Id, h.InboundId, h.Remark, h.Address, h.Port})
++		}
++	}
++	// Offer a direct address only when the native renderer emits it.
++	for _, ib := range inbounds {
++		if covered[ib.Id] {
++			continue
++		}
++		var stream struct {
++			External []json.RawMessage `json:"externalProxy"`
++		}
++		if ib.StreamSettings != "" && (json.Unmarshal([]byte(ib.StreamSettings), &stream) != nil || len(stream.External) > 0) {
++			continue
++		}
++		rows = append(rows, sallyHost{"inbound", -ib.Id, ib.Id, ib.Remark, "", ib.Port})
++	}
++	return rows, nil
++}
++func filterClientIDs(ids []int, valid map[int]bool) []int {
++	out := make([]int, 0, len(ids))
++	seen := make(map[int]bool, len(ids))
++	for _, id := range ids {
++		if valid[id] && !seen[id] {
++			seen[id] = true
++			out = append(out, id)
++		}
++	}
++	return out
++}
++
++func existingClientIDs(db *gorm.DB, ids []int) ([]int, error) {
++	if len(ids) == 0 {
++		return []int{}, nil
++	}
++	var found []int
++	if err := db.Model(&model.ClientRecord{}).Where("id IN ?", ids).Pluck("id", &found).Error; err != nil {
++		return nil, err
++	}
++	valid := make(map[int]bool, len(found))
++	for _, id := range found {
++		valid[id] = true
++	}
++	return filterClientIDs(ids, valid), nil
++}
++
++func sallyData(c *gin.Context) {
++	db := database.GetDB()
++	hosts, err := sallyHosts(db)
++	if err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	var profiles []model.SallyProfile
++	if err = db.Order("sort_order,id").Find(&profiles).Error; err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	type clientItem struct {
++		Id    int    `json:"id"`
++		Email string `json:"email"`
++	}
++	var people []clientItem
++	if err = db.Model(&model.ClientRecord{}).Select("id,email").Order("email").Find(&people).Error; err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	validClients := make(map[int]bool, len(people))
++	for _, person := range people {
++		validClients[person.Id] = true
++	}
++	var prefs []model.SallyPreference
++	if err = db.Find(&prefs).Error; err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	auto := map[int]bool{}
++	for i := range profiles {
++		if profiles[i].Strategy == "" {
++			profiles[i].Strategy = "leastLoad"
++		}
++		profiles[i].Clients = filterClientIDs(profiles[i].Clients, validClients)
++		profiles[i].AutoJSON = filterClientIDs(profiles[i].AutoJSON, validClients)
++		if profiles[i].Enabled {
++			for _, id := range profiles[i].AutoJSON {
++				if slices.Contains(profiles[i].Clients, id) {
++					auto[id] = true
++				}
++			}
++		}
++	}
++	for _, p := range prefs {
++		if validClients[p.ClientId] {
++			auto[p.ClientId] = p.AutoJSON
++		}
++	}
++	jsonObj(c, gin.H{"profiles": profiles, "hosts": hosts, "people": people, "autoJsonByClient": auto}, nil)
++}
++func uniqueIDs(ids []int) bool {
++	seen := map[int]bool{}
++	for _, id := range ids {
++		if id <= 0 || seen[id] {
++			return false
++		}
++		seen[id] = true
++	}
++	return true
++}
++func sallyStrategy(s string) string {
++	switch strings.TrimSpace(s) {
++	case "", "leastLoad":
++		return "leastLoad"
++	case "failover":
++		return "failover"
++	default:
++		return ""
++	}
++}
++func validateSally(db *gorm.DB, p *model.SallyProfile, checkEndpoints bool) error {
++	p.Remark = strings.TrimSpace(p.Remark)
++	p.Strategy = sallyStrategy(p.Strategy)
++	if p.Strategy == "" {
++		return errors.New("Неизвестная стратегия автовыбора")
++	}
++	ids := slices.Concat(p.Primary, p.Reserve)
++	if p.Remark == "" || len(p.Remark) > 256 || p.SortOrder < 1 || len(p.Primary) < 1 || len(ids) < 2 || len(ids) > 128 || !uniqueIDs(p.Clients) {
++		return errors.New("Нужны имя, порядок и минимум два разных подключения, включая основное")
++	}
++	if checkEndpoints {
++		hosts, err := sallyHosts(db)
++		if err != nil {
++			return err
++		}
++		available := map[int]bool{}
++		for _, h := range hosts {
++			available[h.Id] = true
++		}
++		for _, id := range ids {
++			if !available[id] {
++				return errors.New("Подключение повторяется или недоступно для JSON")
++			}
++			delete(available, id)
++		}
++	}
++	var count int64
++	if len(p.Clients) > 0 {
++		if err := db.Model(&model.ClientRecord{}).Where("id IN ?", p.Clients).Count(&count).Error; err != nil {
++			return err
++		}
++		if int(count) != len(p.Clients) {
++			return errSallyChanged
++		}
++	}
++	if !uniqueIDs(p.AutoJSON) {
++		return errSallyChanged
++	}
++	for _, id := range p.AutoJSON {
++		if !slices.Contains(p.Clients, id) {
++			return errSallyChanged
++		}
++	}
++	if p.AutoJSON == nil {
++		p.AutoJSON = []int{}
++	}
++	if p.Clients == nil {
++		p.Clients = []int{}
++	}
++	if p.Reserve == nil {
++		p.Reserve = []int{}
++	}
++	return nil
++}
++func saveSally(db *gorm.DB, p *model.SallyProfile) error {
++	if p.Id == 0 {
++		p.Revision = 1
++		return db.Create(p).Error
++	}
++	previous := p.Revision
++	p.Revision++
++	result := db.Model(&model.SallyProfile{}).Where("id = ? AND revision = ?", p.Id, previous).Select("*").Updates(p)
++	if result.Error != nil {
++		return result.Error
++	}
++	if result.RowsAffected != 1 {
++		return errSallyChanged
++	}
++	return nil
++}
++func sallySave(c *gin.Context) {
++	var p model.SallyProfile
++	if err := c.ShouldBindJSON(&p); err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	err := database.GetDB().Transaction(func(db *gorm.DB) error {
++		checkEndpoints := true
++		if p.Id != 0 {
++			var existing model.SallyProfile
++			if err := db.Where("id = ? AND revision = ?", p.Id, p.Revision).First(&existing).Error; err != nil {
++				if errors.Is(err, gorm.ErrRecordNotFound) {
++					return errSallyChanged
++				}
++				return err
++			}
++			clients, err := existingClientIDs(db, existing.Clients)
++			if err != nil {
++				return err
++			}
++			valid := make(map[int]bool, len(clients))
++			for _, id := range clients {
++				valid[id] = true
++			}
++			p.Clients = clients
++			p.AutoJSON = filterClientIDs(existing.AutoJSON, valid)
++			// A profile with missing endpoints can still be switched off.
++			checkEndpoints = p.Enabled || !slices.Equal(p.Primary, existing.Primary) ||
++				!slices.Equal(p.Reserve, existing.Reserve)
++		}
++		if err := validateSally(db, &p, checkEndpoints); err != nil {
++			return err
++		}
++		return saveSally(db, &p)
++	})
++	jsonObj(c, p, err)
++}
++func sallyRemove(c *gin.Context) {
++	var p model.SallyProfile
++	if err := c.ShouldBindJSON(&p); err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	result := database.GetDB().Where("id = ? AND revision = ?", p.Id, p.Revision).Delete(&model.SallyProfile{})
++	if result.Error == nil && result.RowsAffected != 1 {
++		jsonObj(c, nil, errSallyChanged)
++		return
++	}
++	jsonObj(c, "", result.Error)
++}
++func sallyAssign(c *gin.Context) {
++	var req struct {
++		Email    string `json:"email"`
++		Add      []int  `json:"add"`
++		Remove   []int  `json:"remove"`
++		AutoJSON *bool  `json:"autoJson"`
++	}
++	if err := c.ShouldBindJSON(&req); err != nil {
++		jsonObj(c, nil, err)
++		return
++	}
++	ids := slices.Concat(req.Add, req.Remove)
++	if !uniqueIDs(ids) || (len(ids) == 0 && req.AutoJSON == nil) || req.Email == "" {
++		jsonObj(c, nil, errSallyChanged)
++		return
++	}
++	err := database.GetDB().Transaction(func(tx *gorm.DB) error {
++		var client model.ClientRecord
++		if err := tx.Select("id").Where("email = ?", req.Email).First(&client).Error; err != nil {
++			return err
++		}
++		if req.AutoJSON != nil {
++			pref := model.SallyPreference{ClientId: client.Id, AutoJSON: *req.AutoJSON}
++			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "client_id"}}, DoUpdates: clause.AssignmentColumns([]string{"auto_json"})}).Create(&pref).Error; err != nil {
++				return err
++			}
++		}
++		if len(ids) == 0 {
++			return nil
++		}
++		var ps []model.SallyProfile
++		if err := tx.Where("id IN ?", ids).Find(&ps).Error; err != nil {
++			return err
++		}
++		if len(ps) != len(ids) {
++			return errSallyChanged
++		}
++		for _, p := range ps {
++			clients, err := existingClientIDs(tx, p.Clients)
++			if err != nil {
++				return err
++			}
++			p.Clients = slices.DeleteFunc(clients, func(id int) bool { return id == client.Id })
++			if slices.Contains(req.Add, p.Id) {
++				p.Clients = append(p.Clients, client.Id)
++			}
++			valid := make(map[int]bool, len(p.Clients))
++			for _, id := range p.Clients {
++				valid[id] = true
++			}
++			p.AutoJSON = filterClientIDs(p.AutoJSON, valid)
++			if err := saveSally(tx, &p); err != nil {
++				return err
++			}
++		}
++		return nil
++	})
++	jsonObj(c, "", err)
++}
+diff --git a/internal/web/controller/sally_test.go b/internal/web/controller/sally_test.go
+new file mode 100644
+index 0000000..395dc00
+--- /dev/null
++++ b/internal/web/controller/sally_test.go
+@@ -0,0 +1,238 @@
++package controller
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/database"
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++)
++
++func sallyJSONRequest(t *testing.T, router *gin.Engine, method, path string, payload any) *httptest.ResponseRecorder {
++	t.Helper()
++	var body []byte
++	if payload != nil {
++		var err error
++		body, err = json.Marshal(payload)
++		if err != nil {
++			t.Fatalf("marshal payload: %v", err)
++		}
++	}
++	req := httptest.NewRequest(method, path, bytes.NewReader(body))
++	if payload != nil {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	resp := httptest.NewRecorder()
++	router.ServeHTTP(resp, req)
++	return resp
++}
++
++func TestSallyProfileSavePrunesDeletedClientsAndPreservesAssignments(t *testing.T) {
++	router := setupSubBalancerRouter(t)
++	db := database.GetDB()
++
++	ib1 := model.Inbound{Enable: true, Protocol: model.VLESS, Port: 10001, Tag: "in-1", Remark: "DE", StreamSettings: "{}"}
++	ib2 := model.Inbound{Enable: true, Protocol: model.VLESS, Port: 10002, Tag: "in-2", Remark: "NL", StreamSettings: "{}"}
++	if err := db.Create(&ib1).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Create(&ib2).Error; err != nil {
++		t.Fatal(err)
++	}
++
++	c1 := model.ClientRecord{Email: "alice@example.invalid", SubID: "sub-alice", Enable: true}
++	c2 := model.ClientRecord{Email: "bob@example.invalid", SubID: "sub-bob", Enable: true}
++	if err := db.Create(&c1).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Create(&c2).Error; err != nil {
++		t.Fatal(err)
++	}
++
++	saveResp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/save", map[string]any{
++		"remark":    "🇪🇺 Автовыбор",
++		"enabled":   true,
++		"sortOrder": 1,
++		"primary":   []int{-ib1.Id},
++		"reserve":   []int{-ib2.Id},
++	})
++	if saveResp.Code != http.StatusOK || !bytes.Contains(saveResp.Body.Bytes(), []byte(`"success":true`)) {
++		t.Fatalf("create profile failed: %s", saveResp.Body.String())
++	}
++	created := responseObj(t, saveResp.Body.String())["obj"].(map[string]any)
++	profileID := int(created["id"].(float64))
++
++	// Assign both clients and set autoJson for alice.
++	for _, email := range []string{c1.Email, c2.Email} {
++		resp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/assign", map[string]any{
++			"email":    email,
++			"add":      []int{profileID},
++			"autoJson": email == c1.Email,
++		})
++		if resp.Code != http.StatusOK || !bytes.Contains(resp.Body.Bytes(), []byte(`"success":true`)) {
++			t.Fatalf("assign %s failed: %s", email, resp.Body.String())
++		}
++	}
++
++	// Delete bob directly, simulating client deletion outside Sally.
++	if err := db.Delete(&c2).Error; err != nil {
++		t.Fatal(err)
++	}
++
++	// Data endpoint must prune the deleted client ID.
++	dataResp := sallyJSONRequest(t, router, http.MethodGet, "/panel/api/sub-balancers/sally/data", nil)
++	if !bytes.Contains(dataResp.Body.Bytes(), []byte(`"success":true`)) {
++		t.Fatalf("sally data failed: %s", dataResp.Body.String())
++	}
++	dataObj := responseObj(t, dataResp.Body.String())["obj"].(map[string]any)
++	if _, present := dataObj["bindings"]; present {
++		t.Fatal("data response still includes unused inbound bindings")
++	}
++	profiles := dataObj["profiles"].([]any)
++	p0 := profiles[0].(map[string]any)
++	clients := p0["clients"].([]any)
++	if len(clients) != 1 || int(clients[0].(float64)) != c1.Id {
++		t.Fatalf("expected only alice (%d) in clients, got %v", c1.Id, clients)
++	}
++
++	// Editing the profile (even if the caller sends stale/empty clients) must succeed,
++	// prune deleted bob, and preserve alice's assignment.
++	updateResp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/save", map[string]any{
++		"id":        profileID,
++		"remark":    "🇩🇪 Автовыбор",
++		"enabled":   true,
++		"sortOrder": 2,
++		"primary":   []int{-ib1.Id},
++		"reserve":   []int{-ib2.Id},
++		"clients":   []int{c1.Id, c2.Id},
++		"revision":  int(p0["revision"].(float64)),
++	})
++	if !bytes.Contains(updateResp.Body.Bytes(), []byte(`"success":true`)) {
++		t.Fatalf("update after deleted client failed: %s", updateResp.Body.String())
++	}
++	var updated model.SallyProfile
++	if err := db.First(&updated, profileID).Error; err != nil {
++		t.Fatal(err)
++	}
++	if len(updated.Clients) != 1 || updated.Clients[0] != c1.Id {
++		t.Fatalf("expected preserved [alice=%d], got %v", c1.Id, updated.Clients)
++	}
++
++	// Toggling autoJson without add/remove must keep profile assignments intact.
++	toggleResp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/assign", map[string]any{
++		"email":    c1.Email,
++		"autoJson": false,
++	})
++	if !bytes.Contains(toggleResp.Body.Bytes(), []byte(`"success":true`)) {
++		t.Fatalf("toggle autoJson failed: %s", toggleResp.Body.String())
++	}
++	if err := db.First(&updated, profileID).Error; err != nil {
++		t.Fatal(err)
++	}
++	if len(updated.Clients) != 1 || updated.Clients[0] != c1.Id {
++		t.Fatalf("autoJson-only assign changed clients: %v", updated.Clients)
++	}
++}
++
++func TestSallyProfileStrategyValidationAndDefault(t *testing.T) {
++	router := setupSubBalancerRouter(t)
++	db := database.GetDB()
++
++	ib1 := model.Inbound{Enable: true, Protocol: model.VLESS, Port: 10101, Tag: "in-s1", Remark: "DE", StreamSettings: "{}"}
++	ib2 := model.Inbound{Enable: true, Protocol: model.VLESS, Port: 10102, Tag: "in-s2", Remark: "NL", StreamSettings: "{}"}
++	if err := db.Create(&ib1).Error; err != nil {
++		t.Fatal(err)
++	}
++	if err := db.Create(&ib2).Error; err != nil {
++		t.Fatal(err)
++	}
++
++	// Omitting strategy defaults to leastLoad for backward compatibility.
++	defaultResp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/save", map[string]any{
++		"remark":    "Legacy Profile",
++		"enabled":   true,
++		"sortOrder": 1,
++		"primary":   []int{-ib1.Id, -ib2.Id},
++	})
++	if defaultResp.Code != http.StatusOK || !bytes.Contains(defaultResp.Body.Bytes(), []byte(`"success":true`)) {
++		t.Fatalf("create default strategy profile failed: %s", defaultResp.Body.String())
++	}
++	defaultObj := responseObj(t, defaultResp.Body.String())["obj"].(map[string]any)
++	if defaultObj["strategy"] != "leastLoad" {
++		t.Fatalf("expected default strategy leastLoad, got %v", defaultObj["strategy"])
++	}
++
++	// Saving explicit failover persists and is returned in /data.
++	failoverResp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/save", map[string]any{
++		"remark":    "Failover LTE",
++		"enabled":   true,
++		"sortOrder": 2,
++		"strategy":  "failover",
++		"primary":   []int{-ib1.Id},
++		"reserve":   []int{-ib2.Id},
++	})
++	if failoverResp.Code != http.StatusOK || !bytes.Contains(failoverResp.Body.Bytes(), []byte(`"success":true`)) {
++		t.Fatalf("create failover profile failed: %s", failoverResp.Body.String())
++	}
++	failoverObj := responseObj(t, failoverResp.Body.String())["obj"].(map[string]any)
++	if failoverObj["strategy"] != "failover" {
++		t.Fatalf("expected strategy failover, got %v", failoverObj["strategy"])
++	}
++
++	// Unknown strategy is rejected.
++	badResp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/save", map[string]any{
++		"remark":    "Bad Strategy",
++		"enabled":   true,
++		"sortOrder": 3,
++		"strategy":  "leastPing",
++		"primary":   []int{-ib1.Id, -ib2.Id},
++	})
++	if !bytes.Contains(badResp.Body.Bytes(), []byte(`"success":false`)) {
++		t.Fatalf("expected unknown strategy to fail, got: %s", badResp.Body.String())
++	}
++}
++
++func TestSallyProfileCanBeDisabledWithUnavailableEndpoint(t *testing.T) {
++	router := setupSubBalancerRouter(t)
++	db := database.GetDB()
++	primary := model.Inbound{Enable: true, Protocol: model.VLESS, Port: 11211, Tag: "switch-primary", StreamSettings: "{}"}
++	reserve := model.Inbound{Enable: true, Protocol: model.VLESS, Port: 11212, Tag: "switch-reserve", StreamSettings: "{}"}
++	for _, inbound := range []*model.Inbound{&primary, &reserve} {
++		if err := db.Create(inbound).Error; err != nil {
++			t.Fatal(err)
++		}
++	}
++	save := func(profile model.SallyProfile, want bool) model.SallyProfile {
++		t.Helper()
++		resp := sallyJSONRequest(t, router, http.MethodPost, "/panel/api/sub-balancers/sally/save", profile)
++		var body struct {
++			Success bool
++			Obj     model.SallyProfile
++		}
++		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil || body.Success != want {
++			t.Fatalf("save enabled=%v success=%v want %v: %s (%v)", profile.Enabled, body.Success, want, resp.Body.String(), err)
++		}
++		return body.Obj
++	}
++	profile := save(model.SallyProfile{
++		Remark: "Switch test", Enabled: true, SortOrder: 1, Primary: []int{-primary.Id}, Reserve: []int{-reserve.Id},
++	}, true)
++	if err := db.Model(&reserve).Update("enable", false).Error; err != nil {
++		t.Fatal(err)
++	}
++	profile.Enabled = false
++	profile = save(profile, true)
++	if profile.Enabled {
++		t.Fatal("profile is still enabled")
++	}
++	profile.Enabled = true
++	save(profile, false)
++	profile.Enabled = false
++	profile.Reserve = []int{-999999}
++	save(profile, false)
++}
+diff --git a/internal/web/controller/sub_balancer.go b/internal/web/controller/sub_balancer.go
+index d9c6be2..18a853b 100644
+--- a/internal/web/controller/sub_balancer.go
++++ b/internal/web/controller/sub_balancer.go
+@@ -21,6 +21,10 @@ func NewSubBalancerController(g *gin.RouterGroup) *SubBalancerController {
+ 	a := &SubBalancerController{}
+ 	g = g.Group("/sub-balancers")
+ 	g.GET("", a.list)
++	g.GET("/sally/data", sallyData)
++	g.POST("/sally/save", sallySave)
++	g.POST("/sally/remove", sallyRemove)
++	g.POST("/sally/assign", sallyAssign)
+ 	g.POST("", a.create)
+ 	g.POST("/:id", a.update)
+ 	g.DELETE("/:id", a.del)
+diff --git a/internal/web/service/client_crud.go b/internal/web/service/client_crud.go
+index adaa969..cfb135f 100644
+--- a/internal/web/service/client_crud.go
++++ b/internal/web/service/client_crud.go
+@@ -3,6 +3,7 @@ package service
+ import (
+ 	"cmp"
+ 	"context"
++	"crypto/sha256"
+ 	"encoding/base64"
+ 	"encoding/json"
+ 	"errors"
+@@ -1300,16 +1301,33 @@ func applyShadowsocksClientMethod(clients []any, settings map[string]any) {
+ }
+ 
+ func (s *ClientService) Update(inboundSvc *InboundService, id int, updated model.Client, limitHwid int, inboundFilter ...int) (bool, error) {
+-	return s.update(inboundSvc, id, updated, limitHwid, false, inboundFilter)
++	return s.update(inboundSvc, id, updated, limitHwid, false, inboundFilter, nil)
+ }
+ 
++// Both ordinary and conditional client updates go through update.
++var clientUpdateLocks [64]sync.Mutex
++
+ // keepInboundFlows: the caller sent no flow, so every inbound keeps its own and an
+ // unlinked record keeps its stored one.
+-func (s *ClientService) update(inboundSvc *InboundService, id int, updated model.Client, limitHwid int, keepInboundFlows bool, inboundFilter []int) (bool, error) {
++func (s *ClientService) update(inboundSvc *InboundService, id int, updated model.Client, limitHwid int, keepInboundFlows bool, inboundFilter []int, partial *partialClientUpdate) (bool, error) {
++	// Keep the precondition and all writes for this client in the same critical section.
++	lock := &clientUpdateLocks[uint(id)%uint(len(clientUpdateLocks))]
++	lock.Lock()
++	defer lock.Unlock()
+ 	existing, err := s.GetByID(id)
+ 	if err != nil {
+ 		return false, err
+ 	}
++
++	if partial != nil {
++		if existing.Email != partial.email {
++			return false, ErrClientIdentityChanged
++		}
++		if partial.expected != nil && sha256.Sum256([]byte(existing.SubID)) != *partial.expected {
++			return false, ErrClientIdentityChanged
++		}
++		fillAbsentClientFields(existing, &updated, &limitHwid, partial.keys)
++	}
+ 	defer watchClientChanges(clientChangeSourcePanel, existing.Email).record()
+ 	inboundIds, err := s.GetInboundIdsForRecord(id)
+ 	if err != nil {
+diff --git a/internal/web/service/client_partial_update.go b/internal/web/service/client_partial_update.go
+index f6385e4..a686495 100644
+--- a/internal/web/service/client_partial_update.go
++++ b/internal/web/service/client_partial_update.go
+@@ -1,7 +1,10 @@
+ package service
+ 
+ import (
++	"crypto/sha256"
++	"encoding/hex"
+ 	"encoding/json"
++	"errors"
+ 	"strings"
+ 
+ 	"github.com/mhsanaei/3x-ui/v3/internal/database"
+@@ -20,8 +23,33 @@ func (s *ClientService) UpdateByEmailJSON(inboundSvc *InboundService, email stri
+ 	return s.UpdateByEmailClient(inboundSvc, email, req.Client, req.LimitHwid, keys.names, inboundFilter...)
+ }
+ 
++var ErrClientIdentityChanged = errors.New("client subscription changed")
++
++type partialClientUpdate struct {
++	email    string
++	keys     payloadKeys
++	expected *[sha256.Size]byte
++}
++
++// RotateSubIDByEmail compares the expected subscription identity on the master
++// before applying the existing client update and node sync path.
++func (s *ClientService) RotateSubIDByEmail(inboundSvc *InboundService, email, expected, subID string) (bool, error) {
++	var fingerprint [sha256.Size]byte
++	if len(expected) != hex.EncodedLen(len(fingerprint)) || subID == "" {
++		return false, common.NewError("expectedIdentity or subId is invalid")
++	}
++	if _, err := hex.Decode(fingerprint[:], []byte(expected)); err != nil {
++		return false, common.NewError("expectedIdentity is invalid")
++	}
++	return s.updatePartialClient(inboundSvc, email, model.Client{SubID: subID}, 0, []string{"subId"}, &fingerprint, nil)
++}
++
+ // UpdateByEmailClient applies a pre-decoded partial client update using explicit present keys.
+ func (s *ClientService) UpdateByEmailClient(inboundSvc *InboundService, email string, updated model.Client, limitHwid int, presentKeys []string, inboundFilter ...int) (bool, error) {
++	return s.updatePartialClient(inboundSvc, email, updated, limitHwid, presentKeys, nil, inboundFilter)
++}
++
++func (s *ClientService) updatePartialClient(inboundSvc *InboundService, email string, updated model.Client, limitHwid int, presentKeys []string, expected *[sha256.Size]byte, inboundFilter []int) (bool, error) {
+ 	if email == "" {
+ 		return false, common.NewError("client email is required")
+ 	}
+@@ -30,8 +58,9 @@ func (s *ClientService) UpdateByEmailClient(inboundSvc *InboundService, email st
+ 		return false, err
+ 	}
+ 	keys := payloadKeys{names: presentKeys}
+-	fillAbsentClientFields(rec, &updated, &limitHwid, keys)
+-	return s.update(inboundSvc, rec.Id, updated, limitHwid, !keys.has("flow"), inboundFilter)
++	return s.update(inboundSvc, rec.Id, updated, limitHwid, !keys.has("flow"), inboundFilter, &partialClientUpdate{
++		email: email, keys: keys, expected: expected,
++	})
+ }
+ 
+ // payloadKeys is a struct so tools/openapigen, which exports every named
+diff --git a/internal/web/service/sally_rotation_test.go b/internal/web/service/sally_rotation_test.go
+new file mode 100644
+index 0000000..630e2e0
+--- /dev/null
++++ b/internal/web/service/sally_rotation_test.go
+@@ -0,0 +1,42 @@
++package service
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"testing"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++)
++
++func TestSallyRotateRejectsLateUpdate(t *testing.T) {
++	setupBulkDB(t)
++	svc := &ClientService{}
++	inbound := mkInbound(t, 52125, model.VLESS, `{"clients":[],"decryption":"none"}`)
++	client := model.Client{Email: "rotate@example.test", Enable: true, SubID: "original-link", LimitIP: 3}
++	if _, err := svc.CreateOne(&InboundService{}, inbound.Id, client); err != nil {
++		t.Fatal(err)
++	}
++	fingerprint := func(subID string) string {
++		sum := sha256.Sum256([]byte(subID))
++		return hex.EncodeToString(sum[:])
++	}
++	rotate := func(old, next string) error {
++		_, err := svc.RotateSubIDByEmail(&InboundService{}, client.Email, fingerprint(old), next)
++		return err
++	}
++	if err := rotate(client.SubID, "first-link"); err != nil {
++		t.Fatal(err)
++	}
++	if err := rotate("first-link", "current-link"); err != nil {
++		t.Fatal(err)
++	}
++	if err := rotate(client.SubID, "first-link"); !errors.Is(err, ErrClientIdentityChanged) {
++		t.Fatalf("late rotation error = %v", err)
++	}
++	rec := lookupClientRecord(t, client.Email)
++	attached := inboundClientByEmail(t, inbound.Id, client.Email)
++	if rec.SubID != "current-link" || attached.SubID != rec.SubID || !rec.Enable || rec.LimitIP != 3 {
++		t.Fatalf("subscription or unrelated client settings changed")
++	}
++}

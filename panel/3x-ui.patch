@@ -1,0 +1,341 @@
+diff --git a/frontend/src/api/websocket.ts b/frontend/src/api/websocket.ts
+index f71fbbd..1497467 100644
+--- a/frontend/src/api/websocket.ts
++++ b/frontend/src/api/websocket.ts
+@@ -35,6 +35,7 @@ export class WebSocketClient {
+   }
+
+   connect(): void {
++    if (location.protocol === 'file:') return;
+     if (
+       this.ws &&
+       (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+index 2459c79..7503d5f 100644
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -1,3 +1,4 @@
++import './sallyMock';
+ import { createRoot } from 'react-dom/client';
+ import { RouterProvider } from 'react-router/dom';
+ import { message } from 'antd';
+diff --git a/frontend/src/pages/clients/ClientFormModal.tsx b/frontend/src/pages/clients/ClientFormModal.tsx
+index aab3df9..2987a2d 100644
+--- a/frontend/src/pages/clients/ClientFormModal.tsx
++++ b/frontend/src/pages/clients/ClientFormModal.tsx
+@@ -1,3 +1,4 @@
++import { state as sally, setClient } from '@/sally';
+ import { useEffect, useId, useMemo, useRef, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import {
+@@ -293,6 +294,13 @@ export default function ClientFormModal({
+   const uid = useId();
+   const [messageApi, messageContextHolder] = message.useMessage();
+   const isEdit = mode === 'edit';
++  const [autoIds, autoSelect] = useState<number[]>([]);
++  useEffect(() => {
++    if (open)
++      autoSelect(
++        sally.profiles.filter((g) => g.members.includes(client?.email || '')).map((g) => g.id),
++      );
++  }, [open, client?.email]);
+   const minWireguardDeviceLimit = Math.max(1, (client?.wireguardDevices?.length ?? 0) + 1);
+
+   const methods = useForm<Values>({ defaultValues: EMPTY });
+@@ -941,7 +949,15 @@ export default function ClientFormModal({
+           { isEdit: false, email: clientPayload.email as string, externalLinks },
+         );
+       }
+-      if (msg?.success) close();
++      if (msg?.success) {
++        setClient(
++          client?.email || '',
++          String(clientPayload.email || client?.email),
++          values.inboundIds || [],
++          autoIds,
++        );
++        close();
++      }
+     } finally {
+       setSubmitting(false);
+     }
+@@ -1307,6 +1323,18 @@ export default function ClientFormModal({
+                         </Row>
+                       )}
+
++                      <Form.Item label="Автовыбор" extra="Только доступные клиенту входящие">
++                        <Select
++                          mode="multiple"
++                          value={autoIds}
++                          onChange={autoSelect}
++                          options={sally.profiles.map((g) => ({
++                            label: '⚡ ' + g.remark,
++                            value: g.id,
++                          }))}
++                          placeholder="Выберите группы"
++                        />
++                      </Form.Item>
+                       <Form.Item
+                         label={t('pages.clients.attachedInbounds')}
+                         required={!isEdit}
+diff --git a/frontend/src/pages/clients/ClientsPage.tsx b/frontend/src/pages/clients/ClientsPage.tsx
+index 60a74bd..33727d6 100644
+--- a/frontend/src/pages/clients/ClientsPage.tsx
++++ b/frontend/src/pages/clients/ClientsPage.tsx
+@@ -1,3 +1,4 @@
++import { state as sallyState } from '@/sally';
+ import { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import type { ReactNode } from 'react';
+ import { useLocation, useSearchParams } from 'react-router';
+@@ -1307,12 +1308,21 @@ export default function ClientsPage() {
+         className: 'client-inbounds-col',
+         render: (_v, record) => {
+           return (
+-            <ClientInboundChips
+-              ids={record.inboundIds || EMPTY_INBOUND_IDS}
+-              inboundsById={inboundsById}
+-              protocolColors={INBOUND_PROTOCOL_COLORS}
+-              chipLimit={INBOUND_CHIP_LIMIT}
+-            />
++            <>
++              {sallyState.profiles
++                .filter((g) => g.members.includes(record.email))
++                .map((g) => (
++                  <div key={g.id}>
++                    <Tag color={g.enabled ? 'purple' : undefined}>⚡ {g.remark}</Tag>
++                  </div>
++                ))}
++              <ClientInboundChips
++                ids={record.inboundIds || EMPTY_INBOUND_IDS}
++                inboundsById={inboundsById}
++                protocolColors={INBOUND_PROTOCOL_COLORS}
++                chipLimit={INBOUND_CHIP_LIMIT}
++              />
++            </>
+           );
+         },
+       },
+diff --git a/frontend/src/pages/inbounds/InboundsPage.tsx b/frontend/src/pages/inbounds/InboundsPage.tsx
+index e28db2e..a8eca36 100644
+--- a/frontend/src/pages/inbounds/InboundsPage.tsx
++++ b/frontend/src/pages/inbounds/InboundsPage.tsx
+@@ -83,7 +83,7 @@ type GeneralAction = 'import' | 'export' | 'subs' | 'resetInbounds';
+ const subscriptionExportBatchSize = 4;
+
+ // Keep the live route on the slim list until summary freshness and badge details are ready.
+-export default function InboundsPage({ summaryMode = false }: { summaryMode?: boolean }) {
++export default function InboundsPage({ summaryMode = true }: { summaryMode?: boolean }) {
+   const { t } = useTranslation();
+   const { isDark, isUltra, antdThemeConfig } = useTheme();
+   const { isMobile } = useMediaQuery();
+diff --git a/frontend/src/pages/inbounds/list/InboundList.tsx b/frontend/src/pages/inbounds/list/InboundList.tsx
+index 14f2df3..ac992bd 100644
+--- a/frontend/src/pages/inbounds/list/InboundList.tsx
++++ b/frontend/src/pages/inbounds/list/InboundList.tsx
+@@ -1,3 +1,5 @@
++import { useSally } from '@/SallyProfiles';
++import { ThunderboltOutlined } from '@ant-design/icons';
+ import { useCallback, useMemo, useState, type Key } from 'react';
+ import { useLocation, useSearchParams } from 'react-router';
+ import { useTranslation } from 'react-i18next';
+@@ -190,6 +192,8 @@ export default function InboundList({
+     onSwitchEnable,
+   });
+
++  const sally = useSally(columns, searchKey, nodeFilter);
++  const combined = [...sally.rows, ...visibleInbounds];
+   const tableScrollX = useMemo(
+     () => columns.reduce((sum, c) => sum + (typeof c.width === 'number' ? c.width : 0), 0),
+     [columns],
+@@ -240,6 +244,13 @@ export default function InboundList({
+           >
+             {!isMobile && t('pages.inbounds.addInbound')}
+           </Button>
++          <Button
++            aria-label="Создать автовыбор"
++            icon={<ThunderboltOutlined />}
++            onClick={sally.create}
++          >
++            {!isMobile && 'Создать автовыбор'}
++          </Button>
+           <Dropdown trigger={['click']} menu={generalActionsMenu}>
+             <Button
+               type="primary"
+@@ -304,7 +315,8 @@ export default function InboundList({
+     >
+       {isMobile ? (
+         <div className="inbound-cards">
+-          {visibleInbounds.length === 0 ? (
++          {sally.mobile}
++          {combined.length === 0 ? (
+             <div className="card-empty">
+               <ImportOutlined aria-hidden style={{ fontSize: 28, opacity: 0.5 }} />
+               <div>{t('noData')}</div>
+@@ -388,10 +400,11 @@ export default function InboundList({
+         </div>
+       ) : (
+         <Table
+-          columns={columns}
+-          dataSource={visibleInbounds}
++          columns={sally.mixed}
++          dataSource={combined}
+           rowKey={(r) => r.id}
+           rowSelection={{
++            getCheckboxProps: (r) => ({ disabled: r.id < 0 }),
+             selectedRowKeys,
+             onChange: (keys: Key[]) => setSelectedRowKeys(keys as number[]),
+           }}
+@@ -405,7 +418,7 @@ export default function InboundList({
+             setSortState(next);
+             writeInboundSort(next);
+           }}
+-          pagination={paginationFor(visibleInbounds)}
++          pagination={paginationFor(combined)}
+           scroll={{ x: tableScrollX }}
+           size="small"
+           locale={{
+@@ -419,6 +432,7 @@ export default function InboundList({
+         />
+       )}
+
++      {sally.dialogs}
+       <InboundStatsModal
+         open={isMobile && !!statsRecord}
+         record={statsRecord}
+diff --git a/frontend/src/pages/settings/SubBalancerFormModal.tsx b/frontend/src/pages/settings/SubBalancerFormModal.tsx
+index 5eb639e..9fbb11b 100644
+--- a/frontend/src/pages/settings/SubBalancerFormModal.tsx
++++ b/frontend/src/pages/settings/SubBalancerFormModal.tsx
+@@ -53,6 +53,7 @@ function initialState(balancer: SubBalancer | null): SubBalancerFormValues {
+ }
+
+ interface SubBalancerFormModalProps {
++  sally?: React.ReactNode;
+   open: boolean;
+   balancer: SubBalancer | null;
+   // The panel-wide probe values a balancer without an override gets.
+@@ -63,6 +64,7 @@ interface SubBalancerFormModalProps {
+
+ export default function SubBalancerFormModal({
+   open,
++  sally,
+   balancer,
+   panelObservatory = DEFAULT_PING_CONFIG,
+   onClose,
+@@ -75,7 +77,11 @@ export default function SubBalancerFormModal({
+   const isEdit = balancer != null;
+
+   useEffect(() => {
+-    if (open) methods.reset(initialState(balancer));
++    if (open)
++      methods.reset({
++        ...initialState(balancer),
++        ...(sally ? { strategy: 'leastLoad' as const } : {}),
++      });
+   }, [open, balancer, methods]);
+
+   const inboundIds = useWatch({ control: methods.control, name: 'inboundIds' });
+@@ -145,13 +151,30 @@ export default function SubBalancerFormModal({
+     <Modal
+       open={open}
+       title={
+-        isEdit
+-          ? `${t('edit')} ${t('pages.settings.subBalancers.title')}`
+-          : `+ ${t('pages.settings.subBalancers.add')}`
++        sally
++          ? isEdit
++            ? 'Изменить автовыбор'
++            : 'Создать автовыбор'
++          : isEdit
++            ? `${t('edit')} ${t('pages.settings.subBalancers.title')}`
++            : `+ ${t('pages.settings.subBalancers.add')}`
+       }
+       okText={isEdit ? t('pages.clients.submitEdit') : t('create')}
+       cancelText={t('close')}
+       mask={{ closable: false }}
++      centered={!!sally}
++      styles={
++        sally
++          ? {
++              body: {
++                maxHeight: 'calc(100dvh - 185px)',
++                overflowY: 'auto',
++                paddingInlineEnd: 12,
++                paddingTop: 6,
++              },
++            }
++          : undefined
++      }
+       width="640px"
+       onOk={methods.handleSubmit(onFinish)}
+       onCancel={onClose}
+@@ -169,7 +192,12 @@ export default function SubBalancerFormModal({
+           </FormField>
+
+           <FormField label={t('pages.settings.subBalancers.strategy')} name="strategy" required>
+-            <Select options={strategies} />
++            <Select
++              disabled={!!sally}
++              options={
++                sally ? [{ label: 'leastLoad · Стабильность', value: 'leastLoad' }] : strategies
++              }
++            />
+           </FormField>
+
+           <FormField
+@@ -202,6 +230,7 @@ export default function SubBalancerFormModal({
+             onChange={(v) => methods.setValue('inboundIds', v, { shouldDirty: true })}
+           />
+
++          {sally}
+           {showWeights && (inboundIds ?? []).length > 0 && (
+             <Form.Item
+               className="sub-balancer-weights"
+diff --git a/frontend/src/routes.tsx b/frontend/src/routes.tsx
+index 6f5035b..31dc12f 100644
+--- a/frontend/src/routes.tsx
++++ b/frontend/src/routes.tsx
+@@ -1,5 +1,5 @@
+ import { Suspense } from 'react';
+-import { createBrowserRouter, type RouteObject } from 'react-router';
++import { createHashRouter, type RouteObject } from 'react-router';
+ import { Spin } from 'antd';
+
+ import PanelLayout from '@/layouts/PanelLayout';
+@@ -43,6 +43,6 @@ function computeBasename() {
+   return `${trimmed}/panel`;
+ }
+
+-export const router = createBrowserRouter(routes, {
++export const router = createHashRouter(routes, {
+   basename: computeBasename(),
+ });
+diff --git a/frontend/src/utils/index.ts b/frontend/src/utils/index.ts
+index 1afac55..731898f 100644
+--- a/frontend/src/utils/index.ts
++++ b/frontend/src/utils/index.ts
+@@ -949,7 +949,7 @@ export class LanguageManager {
+
+   static getLanguage(scope: LanguageScope = 'panel'): string {
+     const cookieName = languageCookieNames[scope];
+-    let lang = CookieManager.getCookie(cookieName);
++    let lang = localStorage.getItem('mock-lang') || 'ru-RU';
+     if (lang) return lang;
+
+     if (scope === 'subscription') {
+@@ -993,11 +993,11 @@ export class LanguageManager {
+     return lang;
+   }
+
+-  static setLanguage(language: string, scope: LanguageScope = 'panel'): void {
++  static setLanguage(language: string, _scope: LanguageScope = 'panel'): void {
+     if (!LanguageManager.isSupportLanguage(language)) {
+       language = 'en-US';
+     }
+-    CookieManager.setCookie(languageCookieNames[scope], language, 365);
++    localStorage.setItem('mock-lang', language);
+     window.location.reload();
+   }
+
+--
+Sally / 3x-ui v3.13.0

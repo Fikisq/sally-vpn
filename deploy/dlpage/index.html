@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Sally</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'><rect width='48' height='48' rx='12' fill='%23252c37'/><rect x='1.5' y='1.5' width='45' height='45' rx='10.5' fill='none' stroke='%233f4a5a' stroke-width='1.5'/><text x='24' y='31' text-anchor='middle' fill='%23f1f5f9' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif' font-size='22' font-weight='800'>S</text></svg>" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0b0e14;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      min-height: 100vh;
+    }
+    body { padding: 0 0 64px; }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 30;
+      background: #0f131a; border-bottom: 1px solid #1f2530;
+      padding: 14px 16px;
+    }
+    @media (min-width: 768px) { .topbar { padding: 14px 32px; } }
+    .topbar-inner {
+      max-width: 1240px; margin: 0 auto; display: flex;
+      align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    }
+
+    .brand { display: flex; align-items: center; gap: 12px; text-decoration: none; color: inherit; cursor: pointer; }
+    .logo { width: 40px; height: 40px; border-radius: 10px; overflow: hidden; border: 1px solid #30363d; flex-shrink: 0; }
+    .logo svg { display: block; width: 100%; height: 100%; }
+    .title { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; color: #f3f6fa; line-height: 1.2; }
+
+    .search-box { position: relative; min-width: 220px; max-width: 300px; width: 100%; }
+    .search-input {
+      width: 100%; padding: 8px 12px 8px 34px; border-radius: 10px;
+      background: #141922; border: 1px solid #262d3a; color: #f1f5f9;
+      font-family: inherit; font-size: 13.5px; outline: none;
+      transition: border-color .15s, background .15s;
+    }
+    .search-input::placeholder { color: #6e7681; }
+    .search-input:focus { border-color: #4b5568; background: #191f2a; }
+    .search-ico {
+      position: absolute; left: 11px; top: 50%; transform: translateY(-50%);
+      width: 15px; height: 15px; color: #6e7681; pointer-events: none;
+    }
+
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 24px 16px 0; display: flex; flex-direction: column; gap: 28px; }
+    @media (min-width: 768px) { .wrap { padding: 28px 32px 0; } }
+    .content { display: flex; flex-direction: column; gap: 28px; }
+
+    .cat-section { display: flex; flex-direction: column; gap: 14px; }
+    .cat-head-row { display: flex; align-items: center; gap: 10px; }
+    .cat-title { font-size: 15.5px; font-weight: 600; letter-spacing: -0.01em; color: #f1f5f9; white-space: nowrap; }
+    .cat-count {
+      font-size: 12px; color: #6e7681; background: #141922; border: 1px solid #21262d;
+      padding: 1px 7px; border-radius: 999px; font-variant-numeric: tabular-nums;
+    }
+    .cat-line { flex: 1; height: 1px; background: #1b202a; }
+
+    .store-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+      gap: 14px;
+    }
+    .store-card {
+      display: flex; flex-direction: column; gap: 14px;
+      padding: 17px; background: #131821; border: 1px solid #212836; border-radius: 14px;
+      cursor: pointer; text-align: left; font-family: inherit; color: inherit;
+      transition: transform .15s ease, background .15s ease, border-color .15s ease, box-shadow .15s ease;
+    }
+    .store-card:hover {
+      background: #181e2a; border-color: #3a4457;
+      transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+    .store-card:active { transform: translateY(0); }
+    .store-card-dim { opacity: 0.72; }
+    .store-card-dim:hover { opacity: 1; }
+
+    .store-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .store-icon {
+      width: 56px; height: 56px; border-radius: 13px; object-fit: contain;
+      display: block; background: #0d1117; border: 1px solid #262e3d; flex-shrink: 0;
+      padding: 4px;
+    }
+    .store-icon-cover { object-fit: cover; padding: 0; }
+    .ver-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px; font-weight: 600; color: #cbd5e1;
+      background: #0d1117; border: 1px solid #283040;
+      padding: 3px 8px; border-radius: 8px; white-space: nowrap;
+    }
+    .store-name { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: #f1f5f9; line-height: 1.25; }
+    .store-sub { font-size: 12px; color: #7d8694; margin-top: 4px; }
+
+    .empty-state {
+      padding: 44px 20px; text-align: center; color: #8b949e; font-size: 14px;
+      background: #131821; border: 1px solid #212836; border-radius: 14px;
+    }
+
+    .panel { background: #131821; border: 1px solid #212836; border-radius: 16px; overflow: hidden; }
+    .panel-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 20px; background: #10141c; border-bottom: 1px solid #1e2430;
+      flex-wrap: wrap;
+    }
+    .breadcrumbs { display: flex; align-items: center; gap: 6px; font-size: 14px; flex-wrap: wrap; }
+    .crumb {
+      background: transparent; border: 0; padding: 3px 6px; border-radius: 6px;
+      color: #8b949e; font-family: inherit; font-size: 14px; cursor: pointer;
+    }
+    .crumb:hover { color: #f1f5f9; background: #1c2128; }
+    .crumb.current { color: #f1f5f9; font-weight: 600; cursor: default; }
+    .crumb.current:hover { background: transparent; }
+    .crumb-sep { color: #484f58; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      background: #1c2330; border: 1px solid #323c4e; color: #e6edf3;
+      border-radius: 9px; font-family: inherit; font-size: 13px; font-weight: 500;
+      padding: 7px 13px; cursor: pointer; text-decoration: none; white-space: nowrap;
+      transition: background .12s, border-color .12s;
+    }
+    .btn:hover { background: #263042; border-color: #4f5d75; }
+    .btn-ghost { background: transparent; border-color: #262c36; color: #8b949e; }
+    .btn-ghost:hover { color: #f1f5f9; background: #1c2128; border-color: #30363d; }
+    .btn-dl-solid { background: #222b3a; border-color: #3f4d66; color: #f8fafc; }
+    .btn-dl-solid:hover { background: #2d394d; border-color: #5b6d8c; }
+
+    .inner-pad { padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+    .app-banner { display: flex; align-items: center; gap: 16px; }
+    .app-banner-title { font-size: 20px; font-weight: 700; color: #f1f5f9; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .app-banner-sub { font-size: 13px; color: #8b949e; margin-top: 3px; }
+
+    .folders-list, .files-list {
+      display: flex; flex-direction: column; border: 1px solid #1f2633;
+      border-radius: 12px; overflow: hidden; background: #0d1117;
+    }
+    .folder-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 13px 16px; background: transparent; border: 0; border-bottom: 1px solid #1b212d;
+      cursor: pointer; font-family: inherit; color: inherit; text-align: left; width: 100%;
+      transition: background .12s;
+    }
+    .folder-row:last-child { border-bottom: 0; }
+    .folder-row:hover { background: #171d28; }
+    .folder-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .folder-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .folder-svg { width: 22px; height: 22px; color: #8b949e; flex-shrink: 0; }
+    .folder-ver { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14.5px; font-weight: 600; color: #f1f5f9; }
+    .folder-meta { font-size: 12.5px; color: #8b949e; white-space: nowrap; }
+
+    .tag {
+      font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 6px;
+      background: #1c2128; border: 1px solid #30363d; color: #cbd5e1; white-space: nowrap;
+    }
+    .tag-latest { background: #132319; border-color: #22442c; color: #3fb950; }
+    .tag-match { background: #172230; border-color: #2c435e; color: #79c0ff; }
+
+    .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      padding: 6px 12px; border-radius: 8px; border: 1px solid #262c36;
+      background: #0d1117; color: #8b949e; font-family: inherit;
+      font-size: 13px; font-weight: 500; cursor: pointer;
+    }
+    .pill:hover { color: #e6edf3; border-color: #3f4a5a; }
+    .pill.active { background: #242b35; border-color: #545d68; color: #ffffff; }
+
+    .file-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 13px 16px; border-bottom: 1px solid #1b212d; flex-wrap: wrap;
+    }
+    .file-row:last-child { border-bottom: 0; }
+    .file-row:hover { background: #141923; }
+    .file-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; flex-wrap: wrap; }
+    .file-size { font-size: 12.5px; color: #8b949e; white-space: nowrap; }
+    .file-name {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13.5px; color: #f1f5f9; word-break: break-all;
+    }
+    .file-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    .note-box {
+      padding: 12px 14px; background: #0d1117; border: 1px solid #1f2633; border-radius: 10px;
+      font-size: 13px; color: #8b949e; line-height: 1.5;
+    }
+
+    .scroll-top {
+      position: fixed; right: 22px; bottom: 22px; z-index: 40;
+      width: 40px; height: 40px; border-radius: 11px;
+      background: #181e2a; border: 1px solid #323c4e; color: #e6edf3;
+      font-size: 16px; cursor: pointer; display: none;
+      align-items: center; justify-content: center;
+      transition: background .12s, border-color .12s;
+    }
+    .scroll-top:hover { background: #242d3e; border-color: #4f5d75; }
+    .scroll-top.show { display: inline-flex; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <button id="scroll-top" class="scroll-top" title="Наверх" aria-label="Наверх">↑</button>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="12" fill="#252c37"/><rect x="1.5" y="1.5" width="45" height="45" rx="10.5" fill="none" stroke="#3f4a5a" stroke-width="1.5"/><text x="24" y="31" text-anchor="middle" fill="#f1f5f9" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Inter,sans-serif" font-size="22" font-weight="800">S</text></svg>`;
+      const FOLDER_SVG = `<svg class="folder-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>`;
+      const SEARCH_SVG = `<svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`;
+
+      let MANIFEST = { sections: [] };
+      let LOADED = false;
+      let state = { query: "", appId: null, version: null, osFilter: "all" };
+
+      function detectUserOS() {
+        const ua = navigator.userAgent || "";
+        if (/Android/i.test(ua)) return "Android";
+        if (/Mac/i.test(ua) && !/iPhone|iPad/i.test(ua)) return "macOS";
+        if (/Linux/i.test(ua)) return "Linux";
+        if (/Windows/i.test(ua)) return "Windows";
+        return "";
+      }
+
+      const USER_OS = detectUserOS();
+
+      function esc(s) {
+        return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      }
+
+      function allItems() {
+        const out = [];
+        (MANIFEST.sections || []).forEach((s) => (s.items || []).forEach((i) => out.push(i)));
+        return out;
+      }
+
+      function iconImg(item) {
+        const cls = "store-icon" + (item.cover ? " store-icon-cover" : "");
+        return `<img class="${cls}" src="${esc(item.icon || "")}" alt="" loading="lazy" />`;
+      }
+
+      function pluralFiles(n) {
+        const m10 = n % 10, m100 = n % 100;
+        if (m10 === 1 && m100 !== 11) return n + " файл";
+        if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return n + " файла";
+        return n + " файлов";
+      }
+
+      function itemSupportsOS(item, osName) {
+        if (!osName) return true;
+        const rels = item.releases || [];
+        if (rels.length) {
+          const latest = rels.find((r) => r.latest) || rels[0];
+          if (latest && latest.files && latest.files.length) {
+            return latest.files.some((f) => {
+              const fos = (f.os || "").toLowerCase();
+              const target = osName.toLowerCase();
+              if (fos === target) return true;
+              if (target === "android" && fos === "android tv") return true;
+              return fos === "база" || fos === "архив" || fos === "профиль";
+            });
+          }
+        }
+        const sub = (item.sub || "").toLowerCase();
+        const t = osName.toLowerCase();
+        if (t === "windows") return sub.includes("win");
+        if (t === "android") return sub.includes("android") || sub.includes("youtube") || sub.includes("кино") || sub.includes("торрент") || sub.includes("плеер") || sub.includes("wi-fi");
+        if (t === "macos") return sub.includes("mac");
+        if (t === "linux") return sub.includes("linux");
+        return true;
+      }
+
+      function syncHash() {
+        let target = "#/";
+        if (state.appId) target = "#/" + encodeURIComponent(state.appId) + (state.version ? "/" + encodeURIComponent(state.version) : "");
+        if (window.location.hash !== target) history.pushState(null, "", target);
+      }
+
+      function parseHash() {
+        const raw = (window.location.hash || "").replace(/^#\/?/, "");
+        const parts = raw ? raw.split("/").map(decodeURIComponent) : [];
+        const app = allItems().find((a) => a.id === parts[0]) || null;
+        const rel = app && parts[1] ? (app.releases || []).find((r) => r.version === parts[1]) || null : null;
+        state.appId = app ? app.id : null;
+        state.version = rel ? rel.version : null;
+        state.osFilter = "all";
+      }
+
+      function renderHeader() {
+        return `
+          <header class="topbar">
+            <div class="topbar-inner">
+              <a class="brand" href="#/" data-nav="root">
+                <div class="logo">${LOGO_SVG}</div>
+                <div class="title">Sally</div>
+              </a>
+              ${!state.appId ? `
+                <div class="search-box">
+                  ${SEARCH_SVG}
+                  <input id="search-input" class="search-input" type="search" placeholder="Поиск..." value="${esc(state.query)}" autocomplete="off" />
+                </div>
+              ` : ""}
+            </div>
+          </header>
+        `;
+      }
+
+      function renderRoot() {
+        if (!LOADED) return `<div class="empty-state">Загрузка...</div>`;
+        const q = state.query.trim().toLowerCase();
+        const blocks = (MANIFEST.sections || []).map((sec) => {
+          let items = (sec.items || []).filter((item) => {
+            if (!q) return true;
+            return (item.name + " " + (item.sub || "") + " " + sec.title).toLowerCase().includes(q);
+          });
+          if (!items.length) return "";
+
+          if (USER_OS) {
+            items = items.slice().sort((a, b) => {
+              const sa = itemSupportsOS(a, USER_OS) ? 0 : 1;
+              const sb = itemSupportsOS(b, USER_OS) ? 0 : 1;
+              return sa - sb;
+            });
+          }
+
+          const cards = items.map((item) => {
+            const rels = item.releases || [];
+            const latest = rels.find((r) => r.latest) || rels[0];
+            const verBadge = latest ? `<span class="ver-pill">${esc(latest.version)}</span>` : "";
+            const compat = !USER_OS || itemSupportsOS(item, USER_OS);
+            return `
+              <button class="store-card ${compat ? "" : "store-card-dim"}" data-nav-app="${esc(item.id)}">
+                <div class="store-card-top">
+                  ${iconImg(item)}
+                  ${verBadge}
+                </div>
+                <div>
+                  <div class="store-name">${esc(item.name)}</div>
+                  <div class="store-sub">${esc(item.sub || "")}</div>
+                </div>
+              </button>
+            `;
+          }).join("");
+
+          return `
+            <section class="cat-section" id="sec-${esc(sec.id)}">
+              <div class="cat-head-row">
+                <div class="cat-title">${esc(sec.title)}</div>
+                <span class="cat-count">${items.length}</span>
+                <div class="cat-line"></div>
+              </div>
+              <div class="store-grid">${cards}</div>
+            </section>
+          `;
+        }).filter(Boolean).join("");
+
+        return blocks || `<div class="empty-state">Ничего не найдено</div>`;
+      }
+
+      function renderAppReleases(app) {
+        const rels = app.releases || [];
+        const inner = rels.length
+          ? `<div class="folders-list">${rels.map((rel) => `
+              <button class="folder-row" data-nav-ver="${esc(rel.version)}">
+                <div class="folder-left">
+                  ${FOLDER_SVG}
+                  <span class="folder-ver">${esc(rel.version)}</span>
+                  ${rel.latest ? `<span class="tag tag-latest">актуальная</span>` : ""}
+                </div>
+                <div class="folder-right">
+                  <span class="folder-meta">${pluralFiles((rel.files || []).length)} · ${esc(rel.date || "")}</span>
+                  <span style="color:#6e7681;">→</span>
+                </div>
+              </button>
+            `).join("")}</div>`
+          : `<div class="empty-state">Релизы пока не загружены</div>`;
+
+        return `
+          <section class="panel">
+            <div class="panel-bar">
+              <div class="breadcrumbs">
+                <button class="crumb" data-nav="root">Каталог</button>
+                <span class="crumb-sep">/</span>
+                <span class="crumb current">${esc(app.name)}</span>
+              </div>
+              <button class="btn btn-ghost" data-nav="root">← Назад</button>
+            </div>
+            <div class="inner-pad">
+              <div class="app-banner">
+                ${iconImg(app)}
+                <div>
+                  <div class="app-banner-title">${esc(app.name)}</div>
+                  <div class="app-banner-sub">${esc(app.sub || "")}</div>
+                </div>
+              </div>
+              ${inner}
+            </div>
+          </section>
+        `;
+      }
+
+      function renderVersionFiles(app, rel) {
+        const files = rel.files || [];
+        const uniqueOS = Array.from(new Set(files.map((f) => f.os).filter(Boolean)));
+        const showFilter = uniqueOS.length > 1;
+        let visible = state.osFilter === "all" ? files.slice() : files.filter((f) => f.os === state.osFilter);
+        if (USER_OS && state.osFilter === "all") {
+          visible.sort((a, b) => (a.os === USER_OS ? 0 : 1) - (b.os === USER_OS ? 0 : 1));
+        }
+
+        const filterHtml = showFilter
+          ? `<div class="pills">
+              <button class="pill ${state.osFilter === "all" ? "active" : ""}" data-os="all">Все</button>
+              ${uniqueOS.map((os) => `<button class="pill ${state.osFilter === os ? "active" : ""}" data-os="${esc(os)}">${esc(os)}</button>`).join("")}
+            </div>`
+          : "";
+
+        const rows = visible.map((f) => {
+          const isMatch = USER_OS && f.os === USER_OS && showFilter;
+          return `
+            <div class="file-row">
+              <div class="file-left">
+                <span class="tag">${esc(f.label || f.os || "")}</span>
+                <span class="file-name">${esc(f.name)}</span>
+                ${isMatch ? `<span class="tag tag-match">ваша ОС</span>` : ""}
+              </div>
+              <div class="file-actions">
+                <span class="file-size">${esc(f.size || "")}</span>
+                ${f.action_uri ? `<a class="btn" href="${esc(f.action_uri)}">${esc(f.action_label || "Открыть")}</a>` : ""}
+                <a class="btn btn-dl-solid" href="${esc(f.url || "#")}" download>↓ Скачать</a>
+              </div>
+            </div>
+          `;
+        }).join("");
+
+        return `
+          <section class="panel">
+            <div class="panel-bar">
+              <div class="breadcrumbs">
+                <button class="crumb" data-nav="root">Каталог</button>
+                <span class="crumb-sep">/</span>
+                <button class="crumb" data-nav-app="${esc(app.id)}">${esc(app.name)}</button>
+                <span class="crumb-sep">/</span>
+                <span class="crumb current">${esc(rel.version)}</span>
+              </div>
+              <button class="btn btn-ghost" data-nav-app="${esc(app.id)}">← К версиям</button>
+            </div>
+            <div class="inner-pad">
+              <div class="app-banner">
+                ${iconImg(app)}
+                <div>
+                  <div class="app-banner-title">${esc(app.name)} <span class="ver-pill">${esc(rel.version)}</span></div>
+                  <div class="app-banner-sub">${esc(rel.date || "")}</div>
+                </div>
+              </div>
+              ${filterHtml}
+              <div class="files-list">${rows}</div>
+              ${rel.note ? `<div class="note-box">${esc(rel.note)}</div>` : ""}
+            </div>
+          </section>
+        `;
+      }
+
+      function render(keepSearchFocus) {
+        const app = allItems().find((a) => a.id === state.appId) || null;
+        const rel = app && state.version ? (app.releases || []).find((r) => r.version === state.version) || null : null;
+        let body = "";
+        if (!app) body = renderRoot();
+        else if (!rel) body = renderAppReleases(app);
+        else body = renderVersionFiles(app, rel);
+
+        document.getElementById("app").innerHTML = `
+          ${renderHeader()}
+          <main class="wrap">
+            <div class="content">${body}</div>
+          </main>
+        `;
+        if (keepSearchFocus) {
+          const inp = document.getElementById("search-input");
+          if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+        }
+      }
+
+      document.getElementById("app").addEventListener("input", (e) => {
+        if (e.target && e.target.id === "search-input") {
+          state.query = e.target.value;
+          render(true);
+        }
+      });
+
+      document.getElementById("app").addEventListener("click", (e) => {
+        const navRoot = e.target.closest("[data-nav='root']");
+        if (navRoot) {
+          e.preventDefault();
+          state = { ...state, appId: null, version: null, osFilter: "all" };
+          syncHash(); render(); return;
+        }
+        const navApp = e.target.closest("[data-nav-app]");
+        if (navApp) {
+          state = { ...state, appId: navApp.getAttribute("data-nav-app"), version: null, osFilter: "all" };
+          syncHash(); render(); return;
+        }
+        const navVer = e.target.closest("[data-nav-ver]");
+        if (navVer) {
+          state.version = navVer.getAttribute("data-nav-ver");
+          state.osFilter = "all";
+          syncHash(); render(); return;
+        }
+        const osBtn = e.target.closest("[data-os]");
+        if (osBtn) { state.osFilter = osBtn.getAttribute("data-os"); render(); return; }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "/" && !state.appId && document.activeElement?.tagName !== "INPUT") {
+          e.preventDefault();
+          const inp = document.getElementById("search-input");
+          if (inp) inp.focus();
+        }
+      });
+
+      const scrollBtn = document.getElementById("scroll-top");
+      window.addEventListener("scroll", () => {
+        scrollBtn.classList.toggle("show", window.scrollY > 360);
+      }, { passive: true });
+      scrollBtn.addEventListener("click", () => {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+
+      window.addEventListener("hashchange", () => { parseHash(); render(); });
+
+      async function boot() {
+        render();
+        try {
+          const resp = await fetch("/manifest.json", { cache: "no-store", credentials: "same-origin" });
+          if (resp.ok) {
+            MANIFEST = await resp.json();
+          }
+        } catch (_) {}
+        LOADED = true;
+        parseHash();
+        render();
+      }
+
+      boot();
+    })();
+  </script>
+</body>
+</html>

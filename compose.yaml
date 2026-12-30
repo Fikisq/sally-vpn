@@ -1,0 +1,40 @@
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      DIAG_URL: http://diag:8090
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./data:/data
+      - ./secrets:/run/bot:ro
+    stop_grace_period: 30s
+
+  diag:
+    build:
+      context: .
+      dockerfile: deploy/diag/Dockerfile
+    restart: unless-stopped
+    init: true
+    mem_limit: 700m
+    cpus: 1.0
+    shm_size: 256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - /usr/local/x-ui/bin/xray-linux-amd64:/opt/xray/xray:ro
+      - ./diag-runtime:/run/diag:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    stop_grace_period: 15s

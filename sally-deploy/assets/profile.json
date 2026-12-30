@@ -1,0 +1,45 @@
+{
+  "Name": "Россия — базовый",
+  "DomainStrategy": "IPIfNonMatch",
+  "FakeDNS": false,
+  "RouteOrder": "block-proxy-direct",
+  "BlockSites": [
+    "geosite:category-ads"
+  ],
+  "DirectIp": [
+    "geoip:ru",
+    "geoip:private"
+  ],
+  "DirectSites": [
+    "domain:ru",
+    "domain:xn--p1ai",
+    "domain:su",
+    "geosite:category-ru",
+    "domain:yandex.net",
+    "domain:vk.com",
+    "domain:ok.ru",
+    "domain:vk.me",
+    "domain:userapi.com",
+    "domain:mycdn.me",
+    "domain:vkuser.net",
+    "domain:vk-cdn.net",
+    "domain:vkuservideo.net",
+    "domain:vkuseraudio.net",
+    "domain:vkuserlive.net"
+  ],
+  "ProxySites": [
+    "domain:google.com",
+    "domain:googleapis.com",
+    "domain:gstatic.com",
+    "domain:youtube.com",
+    "domain:googlevideo.com",
+    "domain:telegram.org",
+    "domain:t.me",
+    "domain:x.com",
+    "domain:twitter.com",
+    "domain:youtu.be",
+    "domain:ytimg.com",
+    "domain:master.sally.test"
+  ],
+  "LastUpdated": "1798185935"
+}

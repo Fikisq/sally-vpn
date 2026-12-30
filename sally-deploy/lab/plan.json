@@ -1,0 +1,97 @@
+{
+  "version": 2,
+  "lab": true,
+  "master": {
+    "id": "master",
+    "ip": "192.168.128.10",
+    "domain": "master.sally.test",
+    "name": "🇷🇺 Master",
+    "login": "admin",
+    "site": "sally",
+    "ssh_port": 22,
+    "subscriptions": true,
+    "sub_path": "/sub/",
+    "sub_json_path": "/sub-json/",
+    "ports": {
+      "entry": 443,
+      "caddy": 9443,
+      "panel": 2053,
+      "sub": 2096
+    }
+  },
+  "nodes": [
+    {
+      "id": "germany",
+      "ip": "192.168.128.11",
+      "domain": "germany.sally.test",
+      "name": "🇩🇪 Германия",
+      "login": "admin",
+      "site": "minimal",
+      "ssh_user": "root",
+      "ssh_port": 22,
+      "ssh_key": "/root/.ssh/sally_lab",
+      "transport": "tcp",
+      "hy2": false,
+      "cascade_domain": "cascade-de.sally.test",
+      "cascade_site": "minimal",
+      "ports": {
+        "vless": 443,
+        "caddy": 8443,
+        "panel": 2053,
+        "hy2": 443
+      }
+    },
+    {
+      "id": "netherlands",
+      "ip": "192.168.128.12",
+      "domain": "netherlands.sally.test",
+      "name": "🇳🇱 Нидерланды",
+      "login": "admin",
+      "site": "minimal",
+      "ssh_user": "root",
+      "ssh_port": 22,
+      "ssh_key": "/root/.ssh/sally_lab",
+      "transport": "xhttp",
+      "hy2": false,
+      "cascade_domain": "cascade-nl.sally.test",
+      "cascade_site": "minimal",
+      "ports": {
+        "vless": 443,
+        "caddy": 8443,
+        "panel": 2053,
+        "hy2": 443
+      }
+    },
+    {
+      "id": "finland",
+      "ip": "192.168.128.13",
+      "domain": "finland.sally.test",
+      "name": "🇫🇮 Финляндия",
+      "login": "admin",
+      "site": "minimal",
+      "ssh_user": "root",
+      "ssh_port": 22,
+      "ssh_key": "/root/.ssh/sally_lab",
+      "transport": "tcp",
+      "hy2": true,
+      "cascade_domain": "cascade-fi.sally.test",
+      "cascade_site": "minimal",
+      "ports": {
+        "vless": 443,
+        "caddy": 8443,
+        "panel": 2053,
+        "hy2": 443
+      }
+    }
+  ],
+  "extra_ips": [],
+  "bot": {
+    "host": "finland",
+    "subscription_base": ""
+  },
+  "artifacts": {
+    "master_binary_url": "https://github.com/Fikisq/sally-vpn/releases/latest/download/x-ui-linux-amd64",
+    "master_binary_sha256": "f2f3bdae6c13383a9c624b21b9121fd3c918e314e55683d481964e13f73eec55",
+    "master_binary_path": "/var/cache/sally-deploy/x-ui-sally"
+  }
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch Xray config.json and refresh sanitized outbounds.json
+
+[Path]
+PathModified=/usr/local/x-ui/bin/config.json
+Unit=sally-export-outbounds.service
+
+[Install]
+WantedBy=multi-user.target

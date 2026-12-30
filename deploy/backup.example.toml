@@ -1,0 +1,34 @@
+# Option 1 (WinRAR / 7-Zip AES-256 ZIP): set a strong password here.
+# Option 2 (asymmetric age): leave zip_password empty and set recipient = "age1...".
+zip_password = ""
+recipient = "REPLACE_WITH_PUBLIC_AGE_RECIPIENT"
+hosts = ["master", "node-eu", "node-bot"]
+
+[drive]
+oauth = "/run/bot/google-user.json"
+folder = "REPLACE_WITH_FOLDER_ID"
+
+[debian]
+address = "storage.example.org"
+folder = "/incoming"
+user = "storage"
+key = "/run/bot/storage_key"
+known_hosts = "/run/bot/known_hosts"
+
+[master]
+address = "master.example.org"
+user = "export"
+key = "/run/bot/master_key"
+known_hosts = "/run/bot/known_hosts"
+
+[node-eu]
+address = "eu.example.org"
+user = "export"
+key = "/run/bot/node_eu_key"
+known_hosts = "/run/bot/known_hosts"
+
+[node-bot]
+address = "bot-node.example.org"
+user = "export"
+key = "/run/bot/node_bot_key"
+known_hosts = "/run/bot/known_hosts"

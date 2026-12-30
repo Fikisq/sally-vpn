@@ -1,0 +1,42 @@
+# Sally VPN backup manifest template for a node hosting sally-vpn-bot + diag
+# Copy to /etc/personal-bot-backup.list on the bot host and adjust paths as needed.
+
+# 3x-ui database and Xray runtime config
+sqlite /etc/x-ui/x-ui.db
+file /usr/local/x-ui/bin/config.json
+
+# Caddy decoy & TLS certs
+file /etc/caddy/Caddyfile
+dir /var/lib/caddy/.local/share/caddy/certificates
+optional_file /usr/local/sbin/sally-cert-sync.py
+dir /var/www/sally
+
+# Systemd units
+file /etc/systemd/system/x-ui.service
+optional_file /etc/systemd/journald.conf.d/99-limit.conf
+optional_file /usr/local/sbin/sally-export-outbounds.py
+optional_file /etc/systemd/system/sally-export-outbounds.service
+optional_file /etc/systemd/system/sally-export-outbounds.path
+
+# Firewall, fail2ban, sysctl, SSH
+dir /etc/ufw
+dir /etc/fail2ban/jail.d
+file /etc/sysctl.conf
+dir /etc/sysctl.d
+file /etc/ssh/sshd_config
+dir /etc/ssh/sshd_config.d
+file /root/.ssh/authorized_keys
+file /etc/personal-bot-backup.list
+file /usr/local/sbin/personal-bot-export.py
+
+# Sally VPN bot state and config (private age key stays offline on owner PC)
+sqlite /opt/sally-vpn/data/bot.db
+file /opt/sally-vpn/.env
+file /opt/sally-vpn/compose.yaml
+optional_file /opt/sally-vpn/secrets/backup.toml
+optional_file /opt/sally-vpn/secrets/known_hosts
+optional_file /opt/sally-vpn/secrets/google-user.json
+optional_file /opt/sally-vpn/secrets/master_key
+optional_file /opt/sally-vpn/secrets/node_eu_key
+optional_file /opt/sally-vpn/secrets/node_bot_key
+optional_file /opt/sally-vpn/secrets/storage_key

@@ -1,0 +1,155 @@
+{
+  "sections": [
+    {
+      "id": "tv",
+      "title": "Android TV",
+      "items": [
+        {
+          "id": "smarttube",
+          "name": "SmartTube",
+          "sub": "YouTube без рекламы",
+          "icon": "/icons/smarttube.webp",
+          "releases": []
+        },
+        {
+          "id": "lampa",
+          "name": "Lampa",
+          "sub": "Кино и сериалы",
+          "icon": "/icons/lampa.webp",
+          "releases": []
+        },
+        {
+          "id": "torrserve",
+          "name": "TorrServe",
+          "sub": "Стриминг торрентов",
+          "icon": "/icons/torrserve.webp",
+          "releases": []
+        },
+        {
+          "id": "vlc",
+          "name": "VLC",
+          "sub": "Медиаплеер 4K / MKV",
+          "icon": "/icons/vlc.webp",
+          "releases": []
+        },
+        {
+          "id": "localsend",
+          "name": "LocalSend",
+          "sub": "Передача файлов по Wi-Fi",
+          "icon": "/icons/localsend.webp",
+          "releases": []
+        }
+      ]
+    },
+    {
+      "id": "soft",
+      "title": "Софт и браузеры",
+      "items": [
+        {
+          "id": "telegram",
+          "name": "Telegram",
+          "sub": "Android · Windows",
+          "icon": "/icons/telegram.webp",
+          "releases": []
+        },
+        {
+          "id": "chrome",
+          "name": "Google Chrome",
+          "sub": "Windows x64 · Offline",
+          "icon": "/icons/chrome.svg",
+          "releases": []
+        },
+        {
+          "id": "brave",
+          "name": "Brave",
+          "sub": "Android · Windows",
+          "icon": "/icons/brave.webp",
+          "cover": true,
+          "releases": []
+        },
+        {
+          "id": "rustdesk",
+          "name": "RustDesk",
+          "sub": "Удалённый доступ",
+          "icon": "/icons/rustdesk.webp",
+          "cover": true,
+          "releases": []
+        },
+        {
+          "id": "7zip",
+          "name": "7-Zip",
+          "sub": "Windows · Архиватор",
+          "icon": "/icons/7zip.webp",
+          "releases": []
+        },
+        {
+          "id": "winrar",
+          "name": "WinRAR",
+          "sub": "Windows · Архиватор",
+          "icon": "/icons/winrar.webp",
+          "releases": []
+        },
+        {
+          "id": "notepadpp",
+          "name": "Notepad++",
+          "sub": "Windows · Редактор кода",
+          "icon": "/icons/notepadpp.webp",
+          "releases": []
+        }
+      ]
+    },
+    {
+      "id": "dev",
+      "title": "Разработка",
+      "items": [
+        {
+          "id": "python",
+          "name": "Python",
+          "sub": "3.14 · 3.13 · Windows",
+          "icon": "/icons/python.webp",
+          "releases": []
+        },
+        {
+          "id": "java",
+          "name": "Java (Temurin)",
+          "sub": "JDK 21 LTS · Windows",
+          "icon": "/icons/java.webp",
+          "cover": true,
+          "releases": []
+        },
+        {
+          "id": "go",
+          "name": "Go",
+          "sub": "Windows · Linux",
+          "icon": "/icons/go.webp",
+          "cover": true,
+          "releases": []
+        },
+        {
+          "id": "postgres",
+          "name": "PostgreSQL",
+          "sub": "Windows x64",
+          "icon": "/icons/postgres.webp",
+          "cover": true,
+          "releases": []
+        },
+        {
+          "id": "git",
+          "name": "Git",
+          "sub": "Windows x64",
+          "icon": "/icons/git.webp",
+          "cover": true,
+          "releases": []
+        },
+        {
+          "id": "uv",
+          "name": "uv",
+          "sub": "Win · Linux · Python",
+          "icon": "/icons/uv.webp",
+          "cover": true,
+          "releases": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+# Sally VPN backup manifest template for the master node (3x-ui 3.13.0 + Sally patch)
+# Copy to /etc/personal-bot-backup.list on the master VPS and adjust paths as needed.
+
+# 3x-ui master database and Xray runtime config
+sqlite /etc/x-ui/x-ui.db
+file /usr/local/x-ui/bin/config.json
+
+# Reverse proxy (HAProxy SNI router, Caddy decoys/subs) & TLS certs
+file /etc/haproxy/haproxy.cfg
+file /etc/caddy/Caddyfile
+dir /var/lib/caddy/.local/share/caddy/certificates
+dir /var/lib/caddy/.local/share/caddy/acme
+dir /var/www/sally
+file /etc/personal-bot-backup.list
+file /usr/local/sbin/personal-bot-export.py
+
+# Systemd units
+file /etc/systemd/system/x-ui.service
+optional_file /etc/systemd/journald.conf.d/99-limit.conf
+
+# Firewall, fail2ban, sysctl, SSH
+dir /etc/ufw
+dir /etc/fail2ban/jail.d
+file /etc/sysctl.conf
+dir /etc/sysctl.d
+file /etc/ssh/sshd_config
+dir /etc/ssh/sshd_config.d
+file /root/.ssh/authorized_keys
