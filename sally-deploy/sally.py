@@ -30,14 +30,14 @@ def ask_int(label: str, default: int) -> int:
 
 
 def ask_yes(label: str, *, default: bool = False) -> bool:
-    hint = "[Y/n]" if default else "[y/N]"
+    hint = "(y/n, default y)" if default else "(y/n, default n)"
     while True:
         val = input(f"  {label} {hint}: ").strip().casefold()
         if not val:
             return default
-        if val in ("y", "yes", "д", "да", "1"):
+        if val in ("y", "yes", "1"):
             return True
-        if val in ("n", "no", "н", "нет", "0"):
+        if val in ("n", "no", "0"):
             return False
 
 
@@ -103,8 +103,8 @@ def _print_summary(plan: dict) -> None:
     m = plan["master"]
     print("\n=== Сводка плана ===")
     print(
-        f"  Мастер: {m['name']} ({m['ip']}) · {m['domain']} · "
-        f"порты entry={m['ports']['entry']} caddy={m['ports']['caddy']} "
+        f"  Мастер: {m['name']} ({m['ip']}, ssh={m['ssh_port']}) · {m['domain']} · "
+        f"порты inbound={m['ports']['entry']} caddy={m['ports']['caddy']} "
         f"panel={m['ports']['panel']} sub={m['ports']['sub']} · "
         f"подписки={'да' if m['subscriptions'] else 'нет'}"
     )
@@ -127,6 +127,15 @@ def _detect_ssh_port() -> int:
         port = int(parts[3])
         if 1 <= port <= 65535:
             return port
+    try:
+        out = guest.run("sshd", "-T", check=False)
+        for line in out.splitlines():
+            if line.startswith("port "):
+                port = int(line.split()[1])
+                if 1 <= port <= 65535:
+                    return port
+    except (OSError, ValueError):
+        pass
     return 22
 
 
@@ -146,16 +155,16 @@ def _ask_decoy_theme(label: str, default: str = "minimal") -> str:
 def run_fresh_wizard(*, lab: bool = False) -> tuple[dict, dict[str, str], dict | None]:
     print("\n=== Sally Deploy · Новая установка" + (" (--lab)" if lab else "") + " ===")
     master_ip = ask("IPv4 мастер-ноды")
-    master_ssh_port = ask_int("Порт SSH мастер-ноды", _detect_ssh_port())
+    master_ssh_port = _detect_ssh_port()
     master_domain = ask("Домен мастер-ноды")
-    master_name = ask("Название мастер-ноды", "🇷🇺 Master")
+    master_name = "🇷🇺 Master"
     master_site = _ask_decoy_theme("Сайт-заглушка мастер-ноды", "minimal")
     local_bin = ask("Локальный путь к пропатченному бинарнику x-ui (Enter — скачать с GitHub)", "")
     master_sha = "" if lab else ask("SHA-256 бинарника x-ui (Enter — взять из .sha256 релиза)", "")
 
     # Step 1: Master ports
     mports = {
-        "entry": ask_int("Порт входа (VLESS/каскады/сайт)", model.DEFAULT_MASTER_PORTS["entry"]),
+        "entry": ask_int("Порт inbound (VLESS/каскады/сайт)", model.DEFAULT_MASTER_PORTS["entry"]),
         "caddy": ask_int("Внутренний HTTPS-порт Caddy", model.DEFAULT_MASTER_PORTS["caddy"]),
         "panel": ask_int("Внешний HTTPS-порт панели", model.DEFAULT_MASTER_PORTS["panel"]),
         "sub": ask_int("Локальный порт подписок", model.DEFAULT_MASTER_PORTS["sub"]),
@@ -192,10 +201,13 @@ def run_fresh_wizard(*, lab: bool = False) -> tuple[dict, dict[str, str], dict |
     # Nodes loop (Steps 2 & 3)
     nodes: list[dict] = []
     print("\n--- Зарубежные ноды ---")
-    while True:
-        ip = ask("IPv4 следующей ноды (Enter — закончить добавление нод)", "")
+    while ask_yes(
+        "Добавить зарубежную ноду?" if not nodes else "Добавить ещё одну зарубежную ноду?",
+        default=False,
+    ):
+        ip = ask("IPv4 ноды")
         if not ip:
-            break
+            continue
         node, node_pw = _prompt_node(
             default_login=master_login,
             common_login=common_login,
@@ -362,7 +374,7 @@ def run_manage_menu(plan: dict) -> None:
                 continue
             if choice == "5":
                 plan = add_interactive(plan)
-                print("  Назначьте инбаунды клиентам в панели.")
+                print("  Назначьте новые inbound-ы клиентам в панели.")
                 show_status(plan)
                 continue
             if choice not in ("2", "3", "4", "6", "7"):

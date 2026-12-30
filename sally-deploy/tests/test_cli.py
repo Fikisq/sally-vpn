@@ -32,27 +32,28 @@ def _feed(monkeypatch, answers, passwords=None):
 
 
 def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
+    monkeypatch.setenv("SSH_CONNECTION", "198.51.100.77 54321 203.0.113.10 2222")
+    prompts = []
     # Master -> ports defaults -> subscriptions yes -> common creds -> UFW trusted no ->
-    # Node 1 (TCP, no HY2, default ports) -> Node 2 (XHTTP, HY2 yes, default ports) -> empty IP ->
-    # Bot on Node 2 -> Cascades at the end (yes, both nodes) -> decoy defaults -> confirm yes
+    # Add node 1 (y) -> Add node 2 (y) -> Add another (default n) ->
+    # Bot on Node 2 -> Cascades at the end (yes, both nodes) -> confirm yes
     answers = [
         "203.0.113.10",        # master IP
-        "2222",                # master SSH port!
         "master.example.com",  # master domain
-        "🇷🇺 Master",           # master name
         "1",                   # master decoy theme (1=minimal)
         "",                    # master binary local path (empty -> GitHub default)
         "a" * 64,              # master binary SHA-256
-        "",                    # master entry port [443]
+        "",                    # master inbound port [443]
         "",                    # master caddy port [9443]
         "",                    # master panel port [2053]
         "",                    # master sub port [2096]
-        "",                    # subscriptions [Y/n] -> True
-        "",                    # common login [Y/n] -> True
+        "",                    # subscriptions (y/n, default y) -> True
+        "",                    # common login (y/n, default y) -> True
         "admin",               # login
-        "",                    # common password [Y/n] -> True
-        "",                    # extra trusted IPs [y/N] -> False
+        "",                    # common password (y/n, default y) -> True
+        "",                    # extra trusted IPs (y/n, default n) -> False
         # Node 1
+        "y",                   # add foreign node? (y/n, default n)
         "198.51.100.11",       # node1 IP
         "de",                  # node1 id
         "root",                # ssh_user
@@ -61,9 +62,10 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
         "de.example.com",      # domain
         "🇩🇪 Германия",         # name
         "1",                   # transport: 1=tcp
-        "n",                   # hy2 [y/N]
-        "n",                   # change node ports [y/N]
+        "n",                   # hy2 (y/n, default n)
+        "n",                   # change node ports (y/n, default n)
         # Node 2
+        "y",                   # add another node? (y/n, default n)
         "198.51.100.12",       # node2 IP
         "nl",                  # node2 id
         "root",                # ssh_user
@@ -72,9 +74,9 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
         "nl.example.com",      # domain
         "🇳🇱 Нидерланды",       # name
         "2",                   # transport: 2=xhttp
-        "y",                   # hy2 [y/N]
-        "n",                   # change node ports [y/N]
-        # End nodes
+        "y",                   # hy2 (y/n, default n)
+        "n",                   # change node ports (y/n, default n)
+        # End nodes (default n)
         "",
         # Bot placement: 0=skip, 1=master, 2=de, 3=nl
         "3",
@@ -88,9 +90,15 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
         # Confirm plan
         "y",
     ]
-    _feed(monkeypatch, answers, passwords=["PanelPass!", "999:tg-secret-token"])
+    it = iter(answers)
+    pw_it = iter(["PanelPass!", "999:tg-secret-token"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or next(it))
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(pw_it))
 
     plan, passwords, bot_secrets = sally.run_fresh_wizard(lab=False)
+    assert any("(y/n, default y)" in p for p in prompts)
+    assert any("(y/n, default n)" in p for p in prompts)
+    assert not any("Порт SSH мастер" in p or "Название мастер" in p for p in prompts)
     assert plan["master"]["ssh_port"] == 2222
     assert plan["artifacts"]["master_binary_sha256"] == "a" * 64
     assert plan["master"]["subscriptions"] is True
@@ -105,11 +113,11 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
 
 
 def test_fresh_wizard_prompts_subscription_base_when_subs_disabled(monkeypatch):
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setattr(guest, "run", lambda *a, **k: "")
     answers = [
         "203.0.113.10",
-        "22",
         "master.example.com",
-        "🇷🇺 Master",
         "1",
         "",
         "b" * 64,
@@ -120,13 +128,14 @@ def test_fresh_wizard_prompts_subscription_base_when_subs_disabled(monkeypatch):
         "",                    # common password -> True
         "n",                   # extra trusted IPs
         # 1 node
+        "y",                   # add foreign node?
         "198.51.100.11",
         "de",
         "root", "22", "/root/.ssh/id_ed25519",
         "de.example.com",
         "🇩🇪 Германия",
         "1", "n", "n",
-        "",                    # end nodes
+        "",                    # end nodes (default n)
         "1",                   # bot on master
         "777",                 # OWNER_ID
         "https://ext.example.com/sub/",  # required SUBSCRIPTION_BASE!
@@ -135,6 +144,7 @@ def test_fresh_wizard_prompts_subscription_base_when_subs_disabled(monkeypatch):
     ]
     _feed(monkeypatch, answers, passwords=["PanelPass!", "888:tok"])
     plan, _, _ = sally.run_fresh_wizard(lab=False)
+    assert plan["master"]["ssh_port"] == 22
     assert plan["master"]["subscriptions"] is False
     assert plan["bot"]["host"] == "master"
     assert plan["bot"]["subscription_base"] == "https://ext.example.com/sub/"
