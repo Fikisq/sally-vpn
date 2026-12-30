@@ -86,6 +86,9 @@ def make_node(
     cascade_site: str = "minimal",
     cascade_port: int | None = None,
     ports: dict | None = None,
+    mode: str = "managed",
+    panel_base_path: str = "",
+    panel_scheme: str = "https",
 ) -> dict:
     return {
         "id": node_id,
@@ -103,7 +106,14 @@ def make_node(
         "cascade_site": cascade_site,
         "cascade_port": cascade_port,
         "ports": {**DEFAULT_NODE_PORTS, **(ports or {})},
+        "mode": mode,
+        "panel_base_path": panel_base_path,
+        "panel_scheme": panel_scheme,
     }
+
+
+def is_existing_node(node: dict) -> bool:
+    return node.get("mode") == "existing"
 
 
 def reserve_name(node: dict) -> str:
@@ -298,6 +308,21 @@ def normalize_plan(plan: dict, *, lab: bool | None = None) -> dict:
             raise ValueError(f"Недопустимое или повторяющееся название ноды: {node.get('name')!r}")
         seen_names.add(node["name"])
 
+        mode = str(node.get("mode") or "managed").strip().lower()
+        if mode not in ("managed", "existing"):
+            raise ValueError(f"Неизвестный режим ноды {nid}: {mode!r}")
+        node["mode"] = mode
+
+        scheme = str(node.get("panel_scheme") or "https").strip().lower()
+        if scheme not in ("https", "http"):
+            raise ValueError(f"Неизвестная схема панели ноды {nid}: {scheme!r}")
+        node["panel_scheme"] = scheme
+
+        base_path = str(node.get("panel_base_path") or "").strip()
+        if base_path and not re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)?", base_path):
+            raise ValueError(f"Некорректный webBasePath ноды {nid}: {base_path!r}")
+        node["panel_base_path"] = base_path
+
         if not _LOGIN_RE.fullmatch(str(node.get("login") or "")):
             raise ValueError(f"Проверьте логин панели ноды {nid}")
         if node.get("site", "minimal") not in DECOY_THEMES:
@@ -310,9 +335,12 @@ def normalize_plan(plan: dict, *, lab: bool | None = None) -> dict:
         nports_raw = node.get("ports") or {}
         nports = {k: _check_port(nports_raw.get(k, v), f"{nid}.{k}") for k, v in DEFAULT_NODE_PORTS.items()}
         node["ports"] = nports
-        node_tcp_used = [80, INTERNAL_PANEL_PORT, node["ssh_port"], nports["vless"], nports["caddy"], nports["panel"]]
-        if len(set(node_tcp_used)) != len(node_tcp_used):
-            raise ValueError(f"Конфликт TCP-портов на ноде {nid} (проверьте порты vless/caddy/panel/80/20530/SSH)")
+        if mode == "managed":
+            node_tcp_used = [80, INTERNAL_PANEL_PORT, node["ssh_port"], nports["vless"], nports["caddy"], nports["panel"]]
+            if len(set(node_tcp_used)) != len(node_tcp_used):
+                raise ValueError(f"Конфликт TCP-портов на ноде {nid} (проверьте порты vless/caddy/panel/80/20530/SSH)")
+        elif node["ssh_port"] == nports["panel"]:
+            raise ValueError(f"Конфликт порта SSH и панели на ноде {nid}")
 
         cascade_dom = str(node.get("cascade_domain") or "").strip().lower()
         if cascade_dom:
@@ -349,6 +377,8 @@ def normalize_plan(plan: dict, *, lab: bool | None = None) -> dict:
     if bot_host is not None:
         if bot_host not in seen_ids:
             raise ValueError(f"Неизвестный хост бота: {bot_host!r}")
+        if any(n["id"] == bot_host and is_existing_node(n) for n in nodes):
+            raise ValueError(f"Нельзя разместить бота на внешней подключённой ноде: {bot_host!r}")
         if not master["subscriptions"]:
             if not sub_base:
                 raise ValueError(

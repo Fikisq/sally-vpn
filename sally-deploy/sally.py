@@ -99,6 +99,53 @@ def _prompt_node(
     return node, pw
 
 
+def _prompt_existing_node(*, index: int, ip: str) -> tuple[dict, str]:
+    nid = ask("ID ноды (латиница, напр. de/nl/fi)", f"node{index}").lower()
+    ssh_user = ask("Логин SSH", "root")
+    ssh_port = ask_int("Порт SSH", 22)
+    ssh_key = ask("Путь к SSH-ключу на мастере (пусто — вход по паролю)", "")
+    domain = ask("Домен ноды")
+    name = ask("Название ноды (можно с флагом)", nid.upper())
+    panel_port = ask_int("Внешний HTTPS-порт панели ноды", model.DEFAULT_NODE_PORTS["panel"])
+    panel_base = ask("Базовый путь панели (Enter — определить автоматически из 3x-ui)", "")
+    node = model.make_node(
+        node_id=nid,
+        ip=ip,
+        domain=domain,
+        name=name,
+        ssh_user=ssh_user,
+        ssh_port=ssh_port,
+        ssh_key=ssh_key,
+        ports={"panel": panel_port},
+        mode="existing",
+        panel_base_path=panel_base,
+    )
+    return node, ""
+
+
+def _prompt_node_choice(
+    *,
+    default_login: str,
+    common_login: bool,
+    common_password: str,
+    index: int,
+    ip: str,
+) -> tuple[dict, str]:
+    while True:
+        mode_choice = ask("Режим ноды: 1) Установить с нуля  2) Подключить существующую 3x-ui", "1")
+        if mode_choice == "1":
+            return _prompt_node(
+                default_login=default_login,
+                common_login=common_login,
+                common_password=common_password,
+                index=index,
+                ip=ip,
+            )
+        if mode_choice == "2":
+            return _prompt_existing_node(index=index, ip=ip)
+        print("  Выберите 1 или 2.")
+
+
 def _print_summary(plan: dict) -> None:
     m = plan["master"]
     print("\n=== Сводка плана ===")
@@ -109,6 +156,12 @@ def _print_summary(plan: dict) -> None:
         f"подписки={'да' if m['subscriptions'] else 'нет'}"
     )
     for n in plan["nodes"]:
+        if model.is_existing_node(n):
+            print(
+                f"  Нода {n['id']} [существующая 3x-ui]: {n['name']} ({n['ip']}) · "
+                f"{n['domain']}:{n['ports']['panel']} (бережное подключение)"
+            )
+            continue
         casc = f" · каскад {n['cascade_domain']} (:{n['cascade_port']})" if n.get("cascade_domain") else ""
         print(
             f"  Нода {n['id']}: {n['name']} ({n['ip']}) · {n['domain']} · "
@@ -208,7 +261,7 @@ def run_fresh_wizard(*, lab: bool = False) -> tuple[dict, dict[str, str], dict |
         ip = ask("IPv4 ноды")
         if not ip:
             continue
-        node, node_pw = _prompt_node(
+        node, node_pw = _prompt_node_choice(
             default_login=master_login,
             common_login=common_login,
             common_password=master_pw if common_pw_flag else "",
@@ -216,11 +269,12 @@ def run_fresh_wizard(*, lab: bool = False) -> tuple[dict, dict[str, str], dict |
             ip=ip,
         )
         nodes.append(node)
-        passwords[node["id"]] = node_pw
+        if node_pw:
+            passwords[node["id"]] = node_pw
 
     # Bot placement
     print("\n--- Telegram-бот ---")
-    bot_candidates = ["master", *(n["id"] for n in nodes)]
+    bot_candidates = ["master", *(n["id"] for n in nodes if not model.is_existing_node(n))]
     print("  0. Не устанавливать")
     for idx, cid in enumerate(bot_candidates, 1):
         print(f"  {idx}. {cid}")
@@ -241,9 +295,10 @@ def run_fresh_wizard(*, lab: bool = False) -> tuple[dict, dict[str, str], dict |
             bot_sub_base = ask("Внешний SUBSCRIPTION_BASE (https://...)")
 
     # Cascades at the END of Q&A (once all nodes are known)
-    if nodes and ask_yes("Настроить каскады «Запас» через мастер?", default=False):
+    managed_nodes = [n for n in nodes if not model.is_existing_node(n)]
+    if managed_nodes and ask_yes("Настроить каскады «Запас» через мастер?", default=False):
         print("\n--- Каскады «Запас» ---")
-        for node in nodes:
+        for node in managed_nodes:
             if ask_yes(f"Поднять каскад для {node['name']} ({node['id']})?", default=True):
                 node["cascade_domain"] = ask(f"Поддомен на мастере для {model.reserve_name(node)}")
 
@@ -294,6 +349,10 @@ def show_status(plan):
     master = plan["master"]
     lab = plan["lab"]
     for host in [master, *plan["nodes"]]:
+        if model.is_existing_node(host):
+            url = model.public_url(host["domain"], host["ports"]["panel"], host.get("panel_base_path") or "/")
+            print(f"  {host['id']} · {url} · [существующая 3x-ui]")
+            continue
         try:
             with deploy.connections([host], lab=lab):
                 info = deploy.call(host, "status", lab=lab, has_bot=plan["bot"]["host"] == host["id"])
@@ -307,8 +366,8 @@ def show_status(plan):
             print(f"  Подписки · {model.public_url(master['domain'], master['ports']['entry'], master[key])}")
 
 
-def select_hosts(plan, *, nodes_only=False, multiple=False):
-    hosts = list(plan["nodes"])
+def select_hosts(plan, *, nodes_only=False, multiple=False, managed_only=False):
+    hosts = [n for n in plan["nodes"] if not (managed_only and model.is_existing_node(n))]
     if not nodes_only:
         hosts.insert(0, plan["master"])
     if not hosts:
@@ -316,6 +375,8 @@ def select_hosts(plan, *, nodes_only=False, multiple=False):
         return []
     for i, h in enumerate(hosts, 1):
         suffix = " [БОТ]" if plan["bot"]["host"] == h["id"] else ""
+        if model.is_existing_node(h):
+            suffix += " [существующая 3x-ui]"
         print(f"  {i}. {h['name']} ({h['id']}){suffix}")
     if multiple:
         print(f"  {len(hosts)+1}. Все")
@@ -327,14 +388,14 @@ def select_hosts(plan, *, nodes_only=False, multiple=False):
 
 def add_interactive(plan):
     ip = ask("IPv4 новой ноды")
-    node, node_pw = _prompt_node(
+    node, node_pw = _prompt_node_choice(
         default_login=plan["master"]["login"],
         common_login=False,
         common_password="",
         index=len(plan["nodes"]) + 1,
         ip=ip,
     )
-    if ask_yes(f"Поднять каскад «Запас» для {node['name']}?", default=False):
+    if not model.is_existing_node(node) and ask_yes(f"Поднять каскад «Запас» для {node['name']}?", default=False):
         node["cascade_domain"] = ask(f"Поддомен на мастере для {model.reserve_name(node)}")
     return deploy.add_node(plan, node, password=node_pw, auto=plan["lab"])
 
@@ -379,7 +440,12 @@ def run_manage_menu(plan: dict) -> None:
                 continue
             if choice not in ("2", "3", "4", "6", "7"):
                 continue
-            hosts = select_hosts(plan, nodes_only=choice in ("4", "6"), multiple=choice in ("2", "7"))
+            hosts = select_hosts(
+                plan,
+                nodes_only=choice in ("4", "6"),
+                multiple=choice in ("2", "7"),
+                managed_only=choice in ("2", "3", "4", "7"),
+            )
             if not hosts:
                 continue
             host = hosts[0]
@@ -401,7 +467,10 @@ def run_manage_menu(plan: dict) -> None:
             elif choice == "6":
                 if plan["bot"]["host"] == host["id"] and not ask_yes("Удалить ноду с ботом?"):
                     continue
-                wipe = ask_yes("Удалить службы Sally на самой ноде?")
+                if model.is_existing_node(host):
+                    wipe = ask_yes("Снять правило UFW для мастера на этой ноде (3x-ui и данные не трогаются)?")
+                else:
+                    wipe = ask_yes("Удалить службы Sally на самой ноде?")
                 if ask_yes(f"Подтвердить удаление {host['id']}?"):
                     plan = deploy.remove_node(plan, host["id"], wipe_host=wipe)
             elif choice == "7":

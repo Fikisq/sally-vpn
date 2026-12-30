@@ -340,7 +340,7 @@ def _register_node(node: dict, sync_token: str, *, lab: bool, path: str = "/") -
     payload = {
         "name": node["id"],
         "remark": node["name"],
-        "scheme": "https",
+        "scheme": node.get("panel_scheme") or "https",
         "address": node["domain"],
         "port": node["ports"]["panel"],
         "basePath": path,
@@ -683,7 +683,9 @@ def install(
     lab = bool(plan["lab"])
     master = plan["master"]
     nodes = plan["nodes"]
-    all_hosts = [master, *nodes]
+    managed_nodes = [n for n in nodes if not model.is_existing_node(n)]
+    existing_nodes = [n for n in nodes if model.is_existing_node(n)]
+    managed_hosts = [master, *managed_nodes]
     bot_host_id = (plan.get("bot") or {}).get("host")
     trusted = model.cluster_trusted_ips(plan)
 
@@ -693,16 +695,16 @@ def install(
         art = ensure_artifacts(plan)
 
         STATE_DB.record_step(run_id, "packages_and_ufw")
-        parallel(all_hosts, lambda h: call(h, "packages", lab=lab, has_bot=(bot_host_id == h["id"])))
-        parallel(nodes, lambda n: _push_stock_archive(n, lab=lab))
-        parallel(all_hosts, lambda h: call(h, "system", trusted=trusted, lab=lab, has_bot=(bot_host_id == h["id"])))
+        parallel(managed_hosts, lambda h: call(h, "packages", lab=lab, has_bot=(bot_host_id == h["id"])))
+        parallel(managed_nodes, lambda n: _push_stock_archive(n, lab=lab))
+        parallel(managed_hosts, lambda h: call(h, "system", trusted=trusted, lab=lab, has_bot=(bot_host_id == h["id"])))
 
         STATE_DB.record_step(run_id, "panels_and_web")
-        panels = parallel(all_hosts, lambda h: call(
+        panels = parallel(managed_hosts, lambda h: call(
             h, "panel", password=passwords.get(h["id"]), lab=lab, auto=auto,
             master_binary_sha256=art["master_binary_sha256"] if h is master else "",
         ))
-        webs = parallel(all_hosts, lambda h: call(h, "web", plan=plan if h is master else None, lab=lab))
+        webs = parallel(managed_hosts, lambda h: call(h, "web", plan=plan if h is master else None, lab=lab))
         if lab:
             _install_lab_ca_bundle([w.get("ca", "") for w in webs.values()])
 
@@ -721,14 +723,31 @@ def install(
                 start=False,
             )
             try:
-                node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
+                node_xray = parallel(managed_nodes, lambda n: call(n, "configure_node_xray", lab=lab))
+                attached = parallel(
+                    existing_nodes,
+                    lambda n: call(n, "attach_existing_node", master_ip=master["ip"], lab=lab),
+                )
+                for n in existing_nodes:
+                    info = attached[n["id"]]
+                    if info.get("warning"):
+                        print(f"  Внимание ({n['id']}): {info['warning']}", flush=True)
+                    n["panel_base_path"] = info["web_base_path"]
+
                 node_db_ids = {
                     n["id"]: _register_node(n, panels[n["id"]]["node_sync_token"], lab=lab, path=panels[n["id"]].get("web_base_path", "/"))
-                    for n in nodes
+                    for n in managed_nodes
                 }
+                for n in existing_nodes:
+                    info = attached[n["id"]]
+                    node_db_ids[n["id"]] = _register_node(
+                        n, info["node_sync_token"], lab=lab, path=info["web_base_path"]
+                    )
                 _wait_nodes_online(node_db_ids)
-                for n in nodes:
+                for n in managed_nodes:
                     _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
+                for n in existing_nodes:
+                    probe_node(node_db_ids[n["id"]])
 
                 STATE_DB.record_step(run_id, "cascades_and_failover")
                 _sync_master_cascades(plan, node_xray)
@@ -742,7 +761,7 @@ def install(
         if bot_target is not None:
             call(bot_target, "start_bot", lab=lab)
 
-        parallel(all_hosts, lambda h: call(h, "complete", lab=lab))
+        parallel(managed_hosts, lambda h: call(h, "complete", lab=lab))
         STATE_DB.save_plan(plan, step="ready")
     return plan
 
@@ -758,8 +777,26 @@ def add_node(
     lab = bool(updated["lab"])
     master = updated["master"]
     added = next(n for n in updated["nodes"] if n["id"] == node["id"])
-    peers = [master, *(n for n in updated["nodes"] if n["id"] != added["id"])]
+    managed_peers = [
+        master,
+        *(n for n in updated["nodes"] if n["id"] != added["id"] and not model.is_existing_node(n)),
+    ]
     trusted = model.cluster_trusted_ips(updated)
+
+    if model.is_existing_node(added):
+        ssh_nodes = [added, *(n for n in updated["nodes"] if n["id"] != added["id"] and not model.is_existing_node(n))]
+        with connections(ssh_nodes, lab=lab):
+            info = call(added, "attach_existing_node", master_ip=master["ip"], lab=lab)
+            if info.get("warning"):
+                print(f"  Внимание ({added['id']}): {info['warning']}", flush=True)
+            added["panel_base_path"] = info["web_base_path"]
+            parallel(managed_peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
+            node_db_id = _register_node(added, info["node_sync_token"], lab=lab, path=info["web_base_path"])
+            _wait_nodes_online({added["id"]: node_db_id})
+            probe_node(node_db_id)
+            sync_sally_failover_profile(updated)
+            STATE_DB.save_plan(updated, step="ready")
+        return updated
 
     with connections(updated["nodes"], lab=lab):
         ensure_artifacts(updated, include_master=False)
@@ -772,7 +809,7 @@ def add_node(
         if lab and web_res.get("ca"):
             _install_lab_ca_bundle([web_res["ca"]])
 
-        parallel(peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
+        parallel(managed_peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
 
         node_xray = call(added, "configure_node_xray", lab=lab)
         node_db_id = _register_node(added, panel_res["node_sync_token"], lab=lab, path=panel_res.get("web_base_path", "/"))
@@ -796,10 +833,10 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
     updated = model.remove_node_from_plan(plan, node_id)
     lab = bool(updated["lab"])
     master = updated["master"]
-    remaining = [master, *updated["nodes"]]
+    remaining = [master, *(n for n in updated["nodes"] if not model.is_existing_node(n))]
     trusted = model.cluster_trusted_ips(updated)
 
-    ssh_targets = plan["nodes"] if wipe_host else updated["nodes"]
+    ssh_targets = [*(n for n in updated["nodes"] if not model.is_existing_node(n)), *([target] if wipe_host else [])]
     with connections(ssh_targets, lab=lab):
         # 1. Remove target node from Sally Failover profile before deleting its Hosts.
         sync_sally_failover_profile(updated)
@@ -844,7 +881,10 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
         parallel(remaining, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
 
         if wipe_host:
-            call(target, "teardown", lab=lab)
+            if model.is_existing_node(target):
+                call(target, "detach_existing_node", master_ip=master["ip"], lab=lab)
+            else:
+                call(target, "teardown", lab=lab)
 
         STATE_DB.save_plan(updated, step="ready")
     return updated
@@ -854,8 +894,11 @@ def uninstall(plan: dict) -> None:
     lab = bool(plan.get("lab"))
     master = plan["master"]
     nodes = plan["nodes"]
+    managed_nodes = [n for n in nodes if not model.is_existing_node(n)]
+    existing_nodes = [n for n in nodes if model.is_existing_node(n)]
     with connections(nodes, lab=lab):
-        parallel(nodes, lambda n: call(n, "teardown", lab=lab))
+        parallel(managed_nodes, lambda n: call(n, "teardown", lab=lab))
+        parallel(existing_nodes, lambda n: call(n, "detach_existing_node", master_ip=master["ip"], lab=lab))
         call(master, "teardown", lab=lab)
     STATE_DB.clear()
 

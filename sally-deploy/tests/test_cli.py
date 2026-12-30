@@ -55,6 +55,7 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
         # Node 1
         "y",                   # add foreign node? (y/n, default n)
         "198.51.100.11",       # node1 IP
+        "1",                   # mode: 1=managed
         "de",                  # node1 id
         "root",                # ssh_user
         "22",                  # ssh_port
@@ -67,6 +68,7 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
         # Node 2
         "y",                   # add another node? (y/n, default n)
         "198.51.100.12",       # node2 IP
+        "1",                   # mode: 1=managed
         "nl",                  # node2 id
         "root",                # ssh_user
         "22",                  # ssh_port
@@ -132,6 +134,7 @@ def test_fresh_wizard_prompts_subscription_base_when_subs_disabled(monkeypatch):
         # 1 node
         "y",                   # add foreign node?
         "198.51.100.11",
+        "1",                   # mode: 1=managed
         "de",
         "root", "22", "/root/.ssh/id_ed25519",
         "de.example.com",
@@ -225,3 +228,44 @@ def test_remove_bot_node_requires_extra_confirmation_and_uninstall_requires_dele
     sally.run_manage_menu(plan)
     assert uninstalled == [True]
     assert guest is not None
+
+
+def test_fresh_wizard_supports_attaching_existing_3xui_node(monkeypatch):
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setattr(guest, "run", lambda *a, **k: "")
+    answers = [
+        "203.0.113.10",        # master IP
+        "master.example.com",  # master domain
+        "1",                   # decoy theme
+        "",                    # local bin
+        "a" * 64,              # sha256
+        "", "", "", "",        # default master ports
+        "",                    # subscriptions default y
+        "",                    # common login default y
+        "admin",
+        "",                    # common pw default y
+        "n",                   # extra IPs
+        # Existing node
+        "y",                   # add foreign node?
+        "198.51.100.20",       # IP
+        "2",                   # mode: 2=existing 3x-ui
+        "finland",             # id
+        "root",                # ssh_user
+        "22",                  # ssh_port
+        "/root/.ssh/id_ed25519",  # ssh_key
+        "fi.example.com",      # domain
+        "🇫🇮 Финляндия",        # name
+        "60256",               # external panel port
+        "/secret/",            # base path
+        "",                    # add another node? default n
+        "0",                   # bot: skip
+        "y",                   # confirm plan
+    ]
+    _feed(monkeypatch, answers, passwords=["PanelPass!"])
+    plan, passwords, _ = sally.run_fresh_wizard(lab=False)
+    assert len(plan["nodes"]) == 1
+    n = plan["nodes"][0]
+    assert n["mode"] == "existing"
+    assert n["ports"]["panel"] == 60256
+    assert n["panel_base_path"] == "/secret/"
+    assert "finland" not in passwords

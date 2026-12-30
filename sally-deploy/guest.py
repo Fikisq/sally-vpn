@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import ssl
 import subprocess
 import tarfile
@@ -1038,6 +1039,123 @@ def sync_flows(host, actual, wanted):
         raise RuntimeError("Панель не применила flow клиентов")
 
 
+def _parse_xui_version(text: str) -> tuple[int, int, int] | None:
+    match = re.search(r"\bv?(\d+)\.(\d+)\.(\d+)\b", text or "")
+    if not match:
+        return None
+    return int(match[1]), int(match[2]), int(match[3])
+
+
+def _check_xui_db_readonly(db_path: Path) -> None:
+    if not db_path.is_file():
+        raise RuntimeError(f"База 3x-ui не найдена: {db_path}")
+    uri = f"file:{db_path.as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        row = conn.execute("PRAGMA quick_check").fetchone()
+    finally:
+        conn.close()
+    if not row or str(row[0]).lower() != "ok":
+        raise RuntimeError(f"Проверка целостности {db_path} не пройдена: {row}")
+
+
+def attach_existing_node(node: dict, *, master_ip: str, lab: bool = False) -> dict:
+    """Safely inspect an existing 3x-ui node and prepare node-sync access without modifying Xray or sites."""
+    if os.name == "posix" and os.geteuid() != 0:
+        raise RuntimeError("Требуются права root")
+    if not (PANEL / "x-ui").is_file():
+        raise RuntimeError(f"На ноде {node['id']} не найден бинарник {PANEL / 'x-ui'}")
+    if run("systemctl", "is-active", "x-ui", check=False).strip() != "active":
+        raise RuntimeError(f"Служба x-ui на ноде {node['id']} не активна")
+
+    ver_out = run("./x-ui", "-v", cwd=PANEL)
+    parsed = _parse_xui_version(ver_out)
+    if parsed is None:
+        raise RuntimeError(f"Не удалось определить версию 3x-ui на ноде {node['id']}: {ver_out!r}")
+    ver_str = ".".join(str(x) for x in parsed)
+    if parsed < (3, 13, 0):
+        raise RuntimeError(
+            f"На ноде {node['id']} установлена 3x-ui {ver_str}; для подключения требуется >= 3.13.x с поддержкой node-sync"
+        )
+    warning = ""
+    if parsed[:2] != (3, 13):
+        warning = f"Версия 3x-ui на ноде {node['id']} ({ver_str}) отличается от ветки 3.13.x"
+    elif parsed != (3, 13, 0):
+        warning = f"Версия 3x-ui на ноде {node['id']} ({ver_str}) отличается от мастера (3.13.0)"
+
+    _check_xui_db_readonly(ETC_XUI / "x-ui.db")
+
+    base_path = str(node.get("panel_base_path") or "").strip()
+    if not base_path:
+        show_out = run("./x-ui", "setting", "-show", "true", cwd=PANEL)
+        m_base = re.search(r"webBasePath:\s*(\S+)", show_out)
+        raw_base = m_base[1].strip() if m_base else "/"
+        base_path = "/" + raw_base.strip("/") + "/" if raw_base.strip("/") else "/"
+
+    ufw_updated = False
+    ufw_state = run("ufw", "status", check=False)
+    if "Status: active" in ufw_state:
+        run(
+            "ufw",
+            "allow",
+            "from",
+            master_ip,
+            "to",
+            "any",
+            "port",
+            str(node["ports"]["panel"]),
+            "proto",
+            "tcp",
+        )
+        ufw_updated = True
+
+    tok_out = run(
+        "./x-ui",
+        "setting",
+        "-getApiToken",
+        "-tokenName",
+        "sally-node-sync",
+        "-tokenScope",
+        "node-sync",
+        cwd=PANEL,
+    )
+    match = re.search(r"apiToken:\s*(\S+)", tok_out)
+    if not match:
+        raise RuntimeError(f"Не удалось получить node-sync токен на ноде {node['id']}")
+
+    return {
+        "version": ver_str,
+        "warning": warning,
+        "web_base_path": base_path,
+        "node_sync_token": match[1],
+        "ufw_updated": ufw_updated,
+    }
+
+
+def detach_existing_node(node: dict, *, master_ip: str) -> dict:
+    """Remove only the UFW rule added for the master on an attached existing node."""
+    ufw_state = run("ufw", "status", check=False)
+    removed = False
+    if "Status: active" in ufw_state:
+        run(
+            "ufw",
+            "--force",
+            "delete",
+            "allow",
+            "from",
+            master_ip,
+            "to",
+            "any",
+            "port",
+            str(node["ports"]["panel"]),
+            "proto",
+            "tcp",
+            check=False,
+        )
+        removed = True
+    return {"ufw_removed": removed}
+
+
 def handle(op: str, host: dict, args: dict):
     lab = bool(args.get("lab", False))
     if op in {"status", "restart", "credentials", "base_path", "set_path", "bot_url", "vless", "update_vless"}:
@@ -1090,6 +1208,10 @@ def handle(op: str, host: dict, args: dict):
         return any(o.get("tag") == "dns_out" for o in runtime["outbounds"]) and any(
             r.get("outboundTag") == "dns_out" and str(r.get("port")) == "53" for r in runtime["routing"]["rules"]
         )
+    if op == "attach_existing_node":
+        return attach_existing_node(host, master_ip=args["master_ip"], lab=lab)
+    if op == "detach_existing_node":
+        return detach_existing_node(host, master_ip=args["master_ip"])
     if op == "inspect":
         return inspect_host(host, lab=lab, has_bot=bool(args.get("has_bot")))
     if op == "packages":

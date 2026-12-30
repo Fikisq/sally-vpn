@@ -257,6 +257,124 @@ def test_no_restart_for_other_failures(error, monkeypatch, tmp_path):
         guest.wait_https("https://test/", lab=False)
 
 
+def test_attach_existing_node_validates_version_db_ufw_and_token(tmp_path, monkeypatch):
+    import sqlite3
+
+    panel_dir = tmp_path / "x-ui"
+    etc_dir = tmp_path / "etc-x-ui"
+    panel_dir.mkdir()
+    etc_dir.mkdir()
+    (panel_dir / "x-ui").write_text("elf")
+    db = etc_dir / "x-ui.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(guest, "PANEL", panel_dir)
+    monkeypatch.setattr(guest, "ETC_XUI", etc_dir)
+    node = model.make_node(
+        node_id="fi",
+        ip="198.51.100.20",
+        domain="fi.example.com",
+        name="FI",
+        ports={"panel": 60256},
+        mode="existing",
+    )
+
+    # 1. Old version < 3.13 is rejected before touching UFW or tokens
+    monkeypatch.setattr(
+        guest,
+        "run",
+        lambda *a, **k: "active" if "is-active" in a else ("v3.12.9" if "-v" in a else ""),
+    )
+    with pytest.raises(RuntimeError, match="3.12.9"):
+        guest.attach_existing_node(node, master_ip="203.0.113.10")
+
+    # 2. Version 3.13.5 succeeds with warning, reads webBasePath, adds single UFW rule and returns node-sync token
+    calls = []
+
+    def fake_run(*a, **k):
+        calls.append(a)
+        if "is-active" in a:
+            return "active"
+        if "-v" in a:
+            return "v3.13.5"
+        if "-show" in a:
+            return "port: 20530\nwebBasePath: /custom/\n"
+        if a[:2] == ("ufw", "status"):
+            return "Status: active\n"
+        if "-getApiToken" in a:
+            return "apiToken: sync-tok-999\n"
+        return ""
+
+    monkeypatch.setattr(guest, "run", fake_run)
+    res = guest.attach_existing_node(node, master_ip="203.0.113.10")
+    assert res["version"] == "3.13.5"
+    assert "3.13.5" in res["warning"]
+    assert res["web_base_path"] == "/custom/"
+    assert res["node_sync_token"] == "sync-tok-999"
+    assert res["ufw_updated"] is True
+    assert ("ufw", "allow", "from", "203.0.113.10", "to", "any", "port", "60256", "proto", "tcp") in calls
+
+
+def test_add_and_remove_existing_node_never_runs_packages_or_teardown(plan, monkeypatch):
+    ext = model.make_node(
+        node_id="ext1",
+        ip="192.168.128.20",
+        domain="ext1.sally.test",
+        name="External",
+        ssh_key="/root/.ssh/sally_lab",
+        ports={"panel": 60256},
+        mode="existing",
+    )
+    ops = []
+
+    def fake_call(host, op, **args):
+        ops.append((host["id"], op))
+        if op == "attach_existing_node":
+            return {"version": "3.13.0", "warning": "", "web_base_path": "/ext/", "node_sync_token": "tok"}
+        return {}
+
+    @deploy.contextlib.contextmanager
+    def fake_conns(*a, **k):
+        yield
+
+    monkeypatch.setattr(deploy, "connections", fake_conns)
+    monkeypatch.setattr(deploy, "call", fake_call)
+    monkeypatch.setattr(deploy, "_register_node", lambda n, tok, lab=False, path="/": 77)
+    monkeypatch.setattr(deploy, "_wait_nodes_online", lambda ids: None)
+    monkeypatch.setattr(deploy, "probe_node", lambda db_id: ops.append(("master", f"probe:{db_id}")))
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    monkeypatch.setattr(guest, "api", lambda ep, *a: [] if ep in ("inbounds/list", "hosts/raw", "nodes/list") else {})
+
+    updated = deploy.add_node(plan, ext, auto=True)
+    assert ("ext1", "attach_existing_node") in ops
+    assert ("master", "probe:77") in ops
+    assert not any(h == "ext1" and op in ("packages", "system", "panel", "web", "configure_node_xray") for h, op in ops)
+
+    ops.clear()
+    deploy.remove_node(updated, "ext1", wipe_host=True)
+    assert ("ext1", "detach_existing_node") in ops
+    assert not any(h == "ext1" and op == "teardown" for h, op in ops)
+
+
+def test_existing_node_cannot_host_bot_and_is_excluded_from_managed_selection(plan):
+    ext = model.make_node(
+        node_id="ext1",
+        ip="192.168.128.20",
+        domain="ext1.sally.test",
+        name="External",
+        ssh_key="/root/.ssh/sally_lab",
+        mode="existing",
+    )
+    bad = copy.deepcopy(plan)
+    bad["nodes"].append(ext)
+    bad["bot"]["host"] = "ext1"
+    with pytest.raises(ValueError, match="внешней"):
+        model.normalize_plan(bad)
+
+
 def test_xray_waits_for_running(monkeypatch):
     states = iter(["stopped", "running"])
     monkeypatch.setattr(guest, "api", lambda ep: {"xray": {"state": next(states)}})
