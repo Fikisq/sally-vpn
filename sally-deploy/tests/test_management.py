@@ -145,6 +145,7 @@ def test_switch_node_transport_rolls_back(plan, monkeypatch):
 
     monkeypatch.setattr(deploy, "call", call)
     monkeypatch.setattr(deploy, "node_record", lambda n: {"id": 11})
+    monkeypatch.setattr(deploy, "_snapshot_cascade_outbound", lambda n: None)
 
     def sync(*args, **kwargs):
         if len(applied) == 1:
@@ -469,3 +470,43 @@ def test_public_url_includes_non_standard_entry_port(plan, monkeypatch, capsys):
     monkeypatch.setattr(deploy, "call", lambda h, op, **args: seen.append(args))
     deploy._deploy_bot_if_enabled(custom, bot_secrets=None, web_base_path="/base/")
     assert seen[0]["subscription_base"] == "https://master.sally.test:4443/sub/"
+
+
+def test_switch_node_transport_restores_exact_outbound_when_write_xray_fails(plan, monkeypatch):
+    node = plan["nodes"][0]
+    ib_old = templates.build_vless_tcp_inbound(node, private_key="key", public_key="pub", short_ids=["aa"])
+    ib_old["id"] = 10
+    ib_old["nodeId"] = 11
+    current_ib = [copy.deepcopy(ib_old)]
+
+    orig_outbound = templates.build_cascade_outbound(node, client_uuid="u1", public_key="pub", short_id="aa")
+    orig_outbound["streamSettings"]["tcpSettings"] = {"customKeep": True}
+    tpl_state = {"outbounds": [copy.deepcopy(orig_outbound)]}
+
+    def fake_call(host, op, **args):
+        if op == "vless":
+            return copy.deepcopy(current_ib[0])
+        if op == "update_vless":
+            updated = copy.deepcopy(args["inbound"])
+            updated["nodeId"] = 11
+            current_ib[0] = updated
+            return copy.deepcopy(updated)
+        return {}
+
+    monkeypatch.setattr(deploy, "call", fake_call)
+    monkeypatch.setattr(deploy, "node_record", lambda n: {"id": 11})
+    monkeypatch.setattr(guest, "api", lambda ep, *a: [copy.deepcopy(current_ib[0])] if ep == "inbounds/list" else {"status": "online"})
+    monkeypatch.setattr(guest, "read_xray", lambda: (copy.deepcopy(tpl_state), "test"))
+
+    writes = []
+
+    def flaky_write(tpl, url):
+        tpl_state["outbounds"] = copy.deepcopy(tpl["outbounds"])
+        writes.append(copy.deepcopy(tpl["outbounds"][0]))
+        if len(writes) == 1:
+            raise RuntimeError("xray restart lost reply")
+
+    monkeypatch.setattr(guest, "write_xray", flaky_write)
+    with pytest.raises(RuntimeError, match="xray restart lost reply"):
+        deploy.switch_node_transport(plan, node, "xhttp")
+    assert tpl_state["outbounds"][0] == orig_outbound

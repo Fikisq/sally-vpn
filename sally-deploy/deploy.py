@@ -996,6 +996,15 @@ def sync_transport(node, db_id, ib, *, restore_outbound=None):
     return original
 
 
+def _snapshot_cascade_outbound(node):
+    if not node.get("cascade_domain"):
+        return None
+    tpl, _ = guest.read_xray()
+    tag = "cascade-" + node["id"]
+    found = next((o for o in tpl.get("outbounds") or [] if o.get("tag") == tag), None)
+    return copy.deepcopy(found) if found is not None else None
+
+
 def switch_node_transport(plan, node, transport):
     db_id = node_record(node)["id"]
     lab = plan["lab"]
@@ -1006,13 +1015,13 @@ def switch_node_transport(plan, node, transport):
         if node["transport"] == transport:
             return
         new = changed_transport(node, old, transport)
-        saved_outbound = None
+        saved_outbound = _snapshot_cascade_outbound(node)
         try:
             result = call(node, "update_vless", lab=lab, inbound=new)
             if (result["streamSettings"]["network"] != transport
                     or result["streamSettings"]["realitySettings"] != old["streamSettings"]["realitySettings"]):
                 raise RuntimeError("Нода не приняла новый транспорт")
-            saved_outbound = sync_transport(node, db_id, result)
+            sync_transport(node, db_id, result)
             changed = copy.deepcopy(plan)
             next(n for n in changed["nodes"] if n["id"] == node["id"])["transport"] = transport
             STATE_DB.save_plan(changed)
