@@ -468,7 +468,7 @@ def run_manage_menu(plan: dict) -> None:
                 if plan["bot"]["host"] == host["id"] and not ask_yes("Удалить ноду с ботом?"):
                     continue
                 if model.is_existing_node(host):
-                    wipe = ask_yes("Снять правило UFW для мастера на этой ноде (3x-ui и данные не трогаются)?")
+                    wipe = ask_yes("Токены Sally будут отозваны по SSH. Удалить и правило UFW, созданное Sally?")
                 else:
                     wipe = ask_yes("Удалить службы Sally на самой ноде?")
                 if ask_yes(f"Подтвердить удаление {host['id']}?"):

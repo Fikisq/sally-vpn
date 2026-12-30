@@ -331,12 +331,21 @@ def _install_lab_ca_bundle(pem_chunks: list[str]) -> None:
         guest.wait_panel()
 
 
+def _find_node(node):
+    matches = [
+        row for row in guest.api("nodes/list") or []
+        if row.get("name") == node["id"] or row.get("address") == node["domain"]
+    ]
+    if not matches:
+        return None
+    row = matches[0]
+    if len(matches) != 1 or row.get("name") != node["id"] or row.get("address") != node["domain"]:
+        raise RuntimeError(f"Конфликт ID и домена ноды {node['id']} на мастере")
+    return row
+
+
 def _register_node(node: dict, sync_token: str, *, lab: bool, path: str = "/") -> int:
-    nodes = guest.api("nodes/list") or []
-    existing = next(
-        (n for n in nodes if n.get("name") == node["id"] or n.get("address") == node["domain"]),
-        None,
-    )
+    existing = _find_node(node)
     payload = {
         "name": node["id"],
         "remark": node["name"],
@@ -672,6 +681,19 @@ def _deploy_bot_if_enabled(
     return target
 
 
+def _attach_existing(node, master_ip, lab):
+    info = call(node, "attach_existing_node", master_ip=master_ip, lab=lab)
+    if info.get("warning"):
+        print(f"  Внимание ({node['id']}): {info['warning']}", flush=True)
+    node["panel_base_path"] = info["web_base_path"]
+    return info
+
+
+def _confirm_existing(node, master_ip, lab, db_id, info):
+    probe_node(db_id)
+    call(node, "confirm_existing_node", master_ip=master_ip, lab=lab, slot=info["slot"])
+
+
 def install(
     plan: dict,
     *,
@@ -723,17 +745,7 @@ def install(
             )
             try:
                 node_xray = parallel(managed_nodes, lambda n: call(n, "configure_node_xray", lab=lab))
-                attached = parallel(
-                    existing_nodes,
-                    lambda n: call(n, "attach_existing_node", master_ip=master["ip"]),
-                )
-                for n in existing_nodes:
-                    info = attached[n["id"]]
-                    if info.get("warning"):
-                        print(f"  Внимание ({n['id']}): {info['warning']}", flush=True)
-                    n["panel_base_path"] = info["web_base_path"]
-                    n["ufw_rule_added"] = bool(info.get("ufw_updated"))
-
+                attached = parallel(existing_nodes, lambda n: _attach_existing(n, master["ip"], lab))
                 node_db_ids = {
                     n["id"]: _register_node(n, panels[n["id"]]["node_sync_token"], lab=lab, path=panels[n["id"]].get("web_base_path", "/"))
                     for n in managed_nodes
@@ -747,7 +759,7 @@ def install(
                 for n in managed_nodes:
                     _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
                 for n in existing_nodes:
-                    probe_node(node_db_ids[n["id"]])
+                    _confirm_existing(n, master["ip"], lab, node_db_ids[n["id"]], attached[n["id"]])
 
                 STATE_DB.record_step(run_id, "cascades_and_failover")
                 _sync_master_cascades(plan, node_xray)
@@ -784,15 +796,11 @@ def add_node(
 
     if model.is_existing_node(added):
         with connections(ssh_nodes, lab=lab):
-            info = call(added, "attach_existing_node", master_ip=master["ip"])
-            if info.get("warning"):
-                print(f"  Внимание ({added['id']}): {info['warning']}", flush=True)
-            added["panel_base_path"] = info["web_base_path"]
-            added["ufw_rule_added"] = bool(info.get("ufw_updated"))
+            info = _attach_existing(added, master["ip"], lab)
             parallel(managed_peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
             node_db_id = _register_node(added, info["node_sync_token"], lab=lab, path=info["web_base_path"])
             _wait_nodes_online({added["id"]: node_db_id})
-            probe_node(node_db_id)
+            _confirm_existing(added, master["ip"], lab, node_db_id, info)
             sync_sally_failover_profile(updated)
             STATE_DB.save_plan(updated, step="ready")
         return updated
@@ -836,28 +844,17 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
     remaining = [master, *remaining_managed]
     trusted = model.cluster_trusted_ips(updated)
 
-    ssh_targets = [*remaining_managed, *([target] if wipe_host else [])]
+    ssh_targets = remaining_managed.copy()
+    if wipe_host or model.is_existing_node(target):
+        ssh_targets.append(target)
     with connections(ssh_targets, lab=lab):
-        # 1. Remove target node from Sally Failover profile before deleting its Hosts.
+        node_rec = _find_node(target)
         sync_sally_failover_profile(updated)
-
+        if node_rec and model.is_existing_node(target):
+            # Disable remote pushes before deleting local mirrors. 3x-ui cascades
+            # Host deletion by inbound ID, including shared-domain configurations.
+            guest.api(f"nodes/setEnable/{node_rec['id']}", {"enable": False})
         inbounds = guest.api("inbounds/list") or []
-        hosts = guest.api("hosts/raw") or []
-        nodes_list = guest.api("nodes/list") or []
-        node_rec = next(
-            (n for n in nodes_list if n.get("name") == node_id or n.get("address") == target["domain"]),
-            None,
-        )
-
-        # 2. Clean Hosts matching target domain or cascade domain.
-        drop_addrs = {target["domain"]}
-        if target.get("cascade_domain"):
-            drop_addrs.add(target["cascade_domain"])
-        for h in hosts:
-            if str(h.get("address") or "").lower() in drop_addrs:
-                guest.api(f"hosts/del/{h['id']}", {})
-
-        # 3. Remove master's local cascade inbound/outbound/rule AND all inbounds attached to the node.
         if target.get("cascade_port"):
             for ib in inbounds:
                 if ib.get("nodeId") is None and ib.get("port") == target["cascade_port"]:
@@ -871,24 +868,19 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
             guest.write_xray(tpl, test_url)
 
         if node_rec is not None:
-            if model.is_existing_node(target):
-                # Disable node sync first so 3x-ui nodePushPlan sets push=false and never calls Remote.DelInbound.
-                guest.api(f"nodes/setEnable/{node_rec['id']}", {"enable": False})
-                inbounds = guest.api("inbounds/list") or []
             for ib in inbounds:
                 if ib.get("nodeId") == node_rec["id"]:
                     guest.api(f"inbounds/del/{ib['id']}", {})
             guest.api(f"nodes/del/{node_rec['id']}", {})
 
-        # 4. Rebuild master Caddy/HAProxy without removed cascade and update UFW peers.
+        # Rebuild master Caddy/HAProxy without removed cascade and update UFW peers.
         call(master, "web", plan=updated, lab=lab)
         parallel(remaining, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
 
-        if wipe_host:
-            if model.is_existing_node(target):
-                call(target, "detach_existing_node", master_ip=master["ip"], lab=lab)
-            else:
-                call(target, "teardown", lab=lab)
+        if model.is_existing_node(target):
+            call(target, "detach_existing_node", master_ip=master["ip"], remove_rule=wipe_host, lab=lab)
+        elif wipe_host:
+            call(target, "teardown", lab=lab)
 
         STATE_DB.save_plan(updated, step="ready")
     return updated
@@ -907,9 +899,9 @@ def uninstall(plan: dict) -> None:
 
 
 def node_record(node):
-    for record in guest.api("nodes/list"):
-        if record["name"] == node["id"] and record["address"] == node["domain"]:
-            return record
+    record = _find_node(node)
+    if record:
+        return record
     raise RuntimeError("Нода не найдена на мастере")
 
 

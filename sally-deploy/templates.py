@@ -4,9 +4,26 @@ import base64
 import copy
 import html
 import json
+import re
 
 INTERNAL_PANEL_PORT = 20530
 DEFAULT_SUB_UA_REGEX = r"(?i)^(happ|incy|v2raytun)([ /]|$)"
+
+
+_WEB_BASE_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9_-]+/)*$")
+
+
+def normalize_web_base_path(raw: str, *, allow_empty: bool = False) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        if allow_empty:
+            return ""
+        return "/"
+    trimmed = text.strip("/")
+    normalized = f"/{trimmed}/" if trimmed else "/"
+    if not _WEB_BASE_PATH_RE.fullmatch(normalized):
+        raise ValueError(f"Некорректный webBasePath: {raw!r}")
+    return normalized
 
 
 def public_url(domain: str, port: int, path: str = "/") -> str:

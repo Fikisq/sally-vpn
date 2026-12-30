@@ -1,8 +1,10 @@
 import copy
 import json
+import sqlite3
 import ssl
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -258,8 +260,6 @@ def test_no_restart_for_other_failures(error, monkeypatch, tmp_path):
 
 
 def test_attach_existing_node_validates_version_db_ufw_and_token(tmp_path, monkeypatch):
-    import sqlite3
-
     panel_dir = tmp_path / "x-ui"
     etc_dir = tmp_path / "etc-x-ui"
     panel_dir.mkdir()
@@ -267,7 +267,7 @@ def test_attach_existing_node_validates_version_db_ufw_and_token(tmp_path, monke
     (panel_dir / "x-ui").write_text("elf")
     db = etc_dir / "x-ui.db"
     conn = sqlite3.connect(db)
-    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.execute("CREATE TABLE api_tokens (name TEXT PRIMARY KEY, scope TEXT)")
     conn.commit()
     conn.close()
 
@@ -315,27 +315,55 @@ def test_attach_existing_node_validates_version_db_ufw_and_token(tmp_path, monke
     assert "3.13.5" in res["warning"]
     assert res["web_base_path"] == "/custom/"
     assert res["node_sync_token"] == "sync-tok-999"
-    assert res["ufw_updated"] is True
-    assert ("ufw", "allow", "from", "203.0.113.10", "to", "any", "port", "60256", "proto", "tcp") in calls
+    assert any("comment" in c and "sally-node-sync" in c for c in calls)
 
-    # 3. Repeated attach uses distinct tokenName so an active token is not invalidated mid-flight
-    res2 = guest.attach_existing_node(node, master_ip="203.0.113.10")
-    tok_calls = [c for c in calls if "-getApiToken" in c]
-    assert len(tok_calls) == 2
-    assert tok_calls[0][tok_calls[0].index("-tokenName") + 1] != tok_calls[1][tok_calls[1].index("-tokenName") + 1]
-    assert res2["node_sync_token"] == "sync-tok-999"
+
+def test_retry_and_cleanup_scoped_tokens(tmp_path, monkeypatch):
+    monkeypatch.setattr(guest, "ETC_XUI", tmp_path)
+    monkeypatch.setattr(guest, "PANEL", tmp_path)
+    monkeypatch.setattr(guest.shutil, "which", lambda cmd: None)
+    (tmp_path / "x-ui").touch()
+    db = tmp_path / "x-ui.db"
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("CREATE TABLE api_tokens(name TEXT PRIMARY KEY, scope TEXT)")
+        con.execute("INSERT INTO api_tokens VALUES('sally-node-sync-other', 'node-sync')")
+
+    def cli(*a, **kwargs):
+        if "-getApiToken" in a:
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute("INSERT OR REPLACE INTO api_tokens VALUES(?, 'node-sync')", (a[a.index("-tokenName") + 1],))
+            return "apiToken: test-only"
+        return "active" if "is-active" in a else "v3.13.0"
+
+    def names():
+        with closing(sqlite3.connect(db)) as con, con:
+            return {r[0] for r in con.execute("SELECT name FROM api_tokens")}
+
+    monkeypatch.setattr(guest, "run", cli)
+    node = {"id": "test", "panel_base_path": "/", "ports": {"panel": 2053}}
+    args = {"master_ip": "192.0.2.1"}
+    first = guest.handle("attach_existing_node", node, args)
+    guest.handle("confirm_existing_node", node, {**args, "slot": first["slot"]})
+    active = names()
+    for _ in range(3):
+        info = guest.handle("attach_existing_node", node, args)
+        assert names() > active and len(names()) == 3
+    guest.handle("confirm_existing_node", node, {**args, "slot": info["slot"]})
+    assert names() == {"sally-node-sync-other", info["slot"]}
+    guest.handle("attach_existing_node", node, args)
+    for _ in range(2):
+        guest.handle("detach_existing_node", node, args)
+        assert names() == {"sally-node-sync-other"}
 
 
 def test_attach_existing_node_nested_path_and_early_validation(tmp_path, monkeypatch):
-    import sqlite3
-
     panel_dir = tmp_path / "x-ui"
     etc_dir = tmp_path / "etc-x-ui"
     panel_dir.mkdir()
     etc_dir.mkdir()
     (panel_dir / "x-ui").write_text("elf")
     conn = sqlite3.connect(etc_dir / "x-ui.db")
-    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.execute("CREATE TABLE api_tokens (name TEXT PRIMARY KEY, scope TEXT)")
     conn.commit()
     conn.close()
 
@@ -369,7 +397,7 @@ def test_attach_existing_node_nested_path_and_early_validation(tmp_path, monkeyp
     monkeypatch.setattr(guest, "run", run_nested)
     res = guest.attach_existing_node(node, master_ip="203.0.113.10")
     assert res["web_base_path"] == "/admin/ui/"
-    assert model.normalize_web_base_path("/admin/ui/") == "/admin/ui/"
+    assert templates.normalize_web_base_path("/admin/ui/") == "/admin/ui/"
 
     # Invalid webBasePath fails BEFORE touching UFW or minting tokens
     mutated = []
@@ -392,15 +420,13 @@ def test_attach_existing_node_nested_path_and_early_validation(tmp_path, monkeyp
 
 
 def test_attach_and_detach_existing_node_ufw_missing_and_ownership(tmp_path, monkeypatch):
-    import sqlite3
-
     panel_dir = tmp_path / "x-ui"
     etc_dir = tmp_path / "etc-x-ui"
     panel_dir.mkdir()
     etc_dir.mkdir()
     (panel_dir / "x-ui").write_text("elf")
     conn = sqlite3.connect(etc_dir / "x-ui.db")
-    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.execute("CREATE TABLE api_tokens (name TEXT PRIMARY KEY, scope TEXT)")
     conn.commit()
     conn.close()
 
@@ -428,9 +454,8 @@ def test_attach_and_detach_existing_node_ufw_missing_and_ownership(tmp_path, mon
             (_ for _ in ()).throw(FileNotFoundError("ufw"))
         ),
     )
-    res = guest.attach_existing_node(node, master_ip="203.0.113.10")
-    assert res["ufw_updated"] is False
-    assert guest.detach_existing_node({**node, "ufw_rule_added": True}, master_ip="203.0.113.10") == {"ufw_removed": False}
+    guest.attach_existing_node(node, master_ip="203.0.113.10")
+    guest.detach_existing_node(node, master_ip="203.0.113.10")
 
     # 2. Pre-existing user UFW rule is NOT marked as added and NOT deleted on detach
     ufw_cmds = []
@@ -452,19 +477,47 @@ def test_attach_and_detach_existing_node_ufw_missing_and_ownership(tmp_path, mon
         return ""
 
     monkeypatch.setattr(guest, "run", run_preexisting)
-    res_pre = guest.attach_existing_node(node, master_ip="203.0.113.10")
-    assert res_pre["ufw_updated"] is False
+    guest.attach_existing_node(node, master_ip="203.0.113.10")
     assert not any(c[:2] == ("ufw", "allow") for c in ufw_cmds)
-    assert guest.detach_existing_node({**node, "ufw_rule_added": False}, master_ip="203.0.113.10") == {"ufw_removed": False}
+    guest.detach_existing_node(node, master_ip="203.0.113.10")
     assert not any("--force" in c for c in ufw_cmds)
 
-    # 3. Rule added by Sally IS removed on detach
-    monkeypatch.setattr(
-        guest,
-        "run",
-        lambda *a, **k: "Status: active\n" if a[:2] == ("ufw", "status") else "Rule deleted\n",
-    )
-    assert guest.detach_existing_node({**node, "ufw_rule_added": True}, master_ip="203.0.113.10") == {"ufw_removed": True}
+    # A previous attempt created the rule, then timed out before the plan was saved.
+    status = "Status: active\n60256/tcp ALLOW 203.0.113.10 # sally-node-sync"
+    def retry(*a, **kwargs):
+        if a[:2] == ("ufw", "status"):
+            return status
+        return run_preexisting(*a, **kwargs)
+
+    monkeypatch.setattr(guest, "run", retry)
+    guest.attach_existing_node(node, master_ip="203.0.113.10")
+    with pytest.raises(RuntimeError, match="UFW"):
+        guest.detach_existing_node(node, master_ip="203.0.113.10")
+    assert any("--force" in c for c in ufw_cmds)
+
+
+@pytest.mark.parametrize("operation", ["remove", "register"])
+def test_partial_node_match_has_no_side_effects(plan, monkeypatch, operation):
+    node = plan["nodes"][0]
+    node["cascade_domain"] = ""
+    node["cascade_port"] = None
+    calls = []
+
+    def api(endpoint, *args):
+        calls.append(endpoint)
+        if endpoint == "nodes/list":
+            return [{"id": 99, "address": node["domain"], "name": "unrelated"}]
+        return []
+
+    monkeypatch.setattr(guest, "api", api)
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: calls.append("sync"))
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: calls.append("call"))
+    with pytest.raises(RuntimeError, match="Конфликт"):
+        if operation == "register":
+            deploy._register_node(node, "demo", lab=True)
+        else:
+            deploy.remove_node(plan, node["id"])
+    assert calls == ["nodes/list"]
 
 
 def test_remove_existing_node_disables_sync_before_deleting_master_inbounds(plan, monkeypatch):
@@ -476,7 +529,6 @@ def test_remove_existing_node_disables_sync_before_deleting_master_inbounds(plan
         ssh_key="/root/.ssh/sally_lab",
         ports={"panel": 60256},
         mode="existing",
-        ufw_rule_added=True,
     )
     plan_with_ext = model.add_node_to_plan(plan, ext)
     api_calls = []
@@ -488,7 +540,7 @@ def test_remove_existing_node_disables_sync_before_deleting_master_inbounds(plan
         if ep == "inbounds/list":
             return [{"id": 501, "nodeId": 77}, {"id": 502, "nodeId": 77}]
         if ep == "hosts/raw":
-            return []
+            return [{"id": 13, "address": "ext1.sally.test", "inboundId": 999}]
         return {}
 
     @deploy.contextlib.contextmanager
@@ -503,6 +555,7 @@ def test_remove_existing_node_disables_sync_before_deleting_master_inbounds(plan
     deploy.remove_node(plan_with_ext, "ext1", wipe_host=False)
     endpoints = [ep for ep, _ in api_calls]
     assert ("nodes/setEnable/77", {"enable": False}) in api_calls
+    assert "hosts/del/13" not in endpoints
     disable_idx = endpoints.index("nodes/setEnable/77")
     del_ib_idx = endpoints.index("inbounds/del/501")
     del_node_idx = endpoints.index("nodes/del/77")
@@ -569,7 +622,8 @@ def test_add_and_remove_existing_node_never_runs_packages_or_teardown(plan, monk
     def fake_call(host, op, **args):
         ops.append((host["id"], op))
         if op == "attach_existing_node":
-            return {"version": "3.13.0", "warning": "", "web_base_path": "/ext/", "node_sync_token": "tok"}
+            assert args.get("lab") is True
+            return {"version": "3.13.0", "warning": "", "web_base_path": "/ext/", "node_sync_token": "tok", "slot": "test"}
         return {}
 
     @deploy.contextlib.contextmanager
@@ -586,7 +640,7 @@ def test_add_and_remove_existing_node_never_runs_packages_or_teardown(plan, monk
 
     updated = deploy.add_node(plan, ext, auto=True)
     assert ("ext1", "attach_existing_node") in ops
-    assert ("master", "probe:77") in ops
+    assert ops.index(("master", "probe:77")) < ops.index(("ext1", "confirm_existing_node"))
     assert not any(h == "ext1" and op in ("packages", "system", "panel", "web", "configure_node_xray") for h, op in ops)
 
     ops.clear()

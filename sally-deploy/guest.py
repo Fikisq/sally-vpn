@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 import templates
@@ -1059,27 +1060,50 @@ def _check_xui_db_readonly(db_path: Path) -> None:
         raise RuntimeError(f"Проверка целостности {db_path} не пройдена: {row}")
 
 
-_WEB_BASE_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9_-]+/)*$")
+def _sync_slots(master_ip):
+    path = ETC_XUI / f"sally-sync-{ipaddress.IPv4Address(master_ip)}.json"
+    slots = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(slots, dict) or set(slots) - {"active", "pending"} or any(
+        not re.fullmatch(r"sally-node-sync-[0-9a-f]{32}", name) for name in slots.values()
+    ):
+        raise RuntimeError("Некорректный файл имён токенов Sally")
+    return path, slots
 
 
-def _normalize_web_base_path(raw: str) -> str:
-    trimmed = str(raw or "").strip().strip("/")
-    normalized = f"/{trimmed}/" if trimmed else "/"
-    if not _WEB_BASE_PATH_RE.fullmatch(normalized):
-        raise RuntimeError(f"Некорректный webBasePath на ноде: {raw!r}")
-    return normalized
+def _revoke_slots(names):
+    if not names:
+        return
+    # 3x-ui 3.13 CLI has no revoke operation. Match only recorded names and scope.
+    uri = f"file:{(ETC_XUI / 'x-ui.db').as_posix()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
+        db.executemany("DELETE FROM api_tokens WHERE name=? AND scope='node-sync'", [(name,) for name in names])
 
 
-def _ufw_has_master_rule(status_out: str, master_ip: str, port: int) -> bool:
-    port_tok = f"{port}/tcp"
-    for line in status_out.splitlines():
-        parts = line.split()
-        if port_tok in parts and "ALLOW" in parts and master_ip in parts:
-            return True
-    return False
+def confirm_existing_node(master_ip, slot):
+    path, slots = _sync_slots(master_ip)
+    if slots.get("pending") != slot:
+        if slots.get("active") == slot:
+            return
+        raise RuntimeError("Изменился ожидающий токен ноды")
+    if "active" in slots:
+        _revoke_slots([slots["active"]])
+    save(path, json.dumps({"active": slot}))
 
 
-def attach_existing_node(node: dict, *, master_ip: str, token_name: str = "") -> dict:
+def _master_rule(master_ip, port):
+    if not shutil.which("ufw"):
+        return None
+    status = run("ufw", "status")
+    if "Status: active" not in status:
+        return None
+    for line in status.splitlines():
+        rule, _, comment = line.partition("#")
+        if rule.split() == [f"{port}/tcp", "ALLOW", master_ip]:
+            return "owned" if comment.strip() == "sally-node-sync" else "foreign"
+    return "missing"
+
+
+def attach_existing_node(node: dict, *, master_ip: str) -> dict:
     """Safely inspect an existing 3x-ui node and prepare node-sync access without modifying Xray or sites."""
     if os.name == "posix" and os.geteuid() != 0:
         raise RuntimeError("Требуются права root")
@@ -1110,33 +1134,27 @@ def attach_existing_node(node: dict, *, master_ip: str, token_name: str = "") ->
         show_out = run("./x-ui", "setting", "-show", "true", cwd=PANEL)
         m_base = re.search(r"webBasePath:\s*(\S+)", show_out)
         raw_base = m_base[1].strip() if m_base else "/"
-    base_path = _normalize_web_base_path(raw_base)
+    try:
+        base_path = templates.normalize_web_base_path(raw_base)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
 
-    ufw_updated = False
-    if shutil.which("ufw"):
-        ufw_state = run("ufw", "status", check=False)
-        if "Status: active" in ufw_state and not _ufw_has_master_rule(ufw_state, master_ip, node["ports"]["panel"]):
-            ufw_out = run(
-                "ufw",
-                "allow",
-                "from",
-                master_ip,
-                "to",
-                "any",
-                "port",
-                str(node["ports"]["panel"]),
-                "proto",
-                "tcp",
-            )
-            ufw_updated = "Skipping adding existing rule" not in ufw_out
+    path, slots = _sync_slots(master_ip)
+    port = node["ports"]["panel"]
+    if _master_rule(master_ip, port) == "missing":
+        run("ufw", "allow", "from", master_ip, "to", "any", "port", str(port),
+            "proto", "tcp", "comment", "sally-node-sync")
 
-    tok_name = token_name.strip() or f"sally-node-sync-{secrets.token_hex(4)}"
+    # Persist the name before invoking the CLI so interrupted retries reuse one slot.
+    if "pending" not in slots:
+        slots["pending"] = "sally-node-sync-" + secrets.token_hex(16)
+        save(path, json.dumps(slots))
     tok_out = run(
         "./x-ui",
         "setting",
         "-getApiToken",
         "-tokenName",
-        tok_name,
+        slots["pending"],
         "-tokenScope",
         "node-sync",
         cwd=PANEL,
@@ -1150,33 +1168,20 @@ def attach_existing_node(node: dict, *, master_ip: str, token_name: str = "") ->
         "warning": warning,
         "web_base_path": base_path,
         "node_sync_token": match[1],
-        "ufw_updated": ufw_updated,
+        "slot": slots["pending"],
     }
 
 
-def detach_existing_node(node: dict, *, master_ip: str) -> dict:
-    """Remove only the UFW rule that Sally itself added for the master on an attached existing node."""
-    if not node.get("ufw_rule_added") or not shutil.which("ufw"):
-        return {"ufw_removed": False}
-    ufw_state = run("ufw", "status", check=False)
-    if "Status: active" not in ufw_state:
-        return {"ufw_removed": False}
-    out = run(
-        "ufw",
-        "--force",
-        "delete",
-        "allow",
-        "from",
-        master_ip,
-        "to",
-        "any",
-        "port",
-        str(node["ports"]["panel"]),
-        "proto",
-        "tcp",
-        check=False,
-    )
-    return {"ufw_removed": "Rule deleted" in out}
+def detach_existing_node(node: dict, *, master_ip: str, remove_rule: bool = True):
+    path, slots = _sync_slots(master_ip)
+    _revoke_slots(slots.values())
+    path.unlink(missing_ok=True)
+    port = node["ports"]["panel"]
+    if remove_rule and _master_rule(master_ip, port) == "owned":
+        run("ufw", "--force", "delete", "allow", "from", master_ip, "to", "any",
+            "port", str(port), "proto", "tcp")
+        if _master_rule(master_ip, port) == "owned":
+            raise RuntimeError("Не удалось удалить правило UFW Sally")
 
 
 def handle(op: str, host: dict, args: dict):
@@ -1232,9 +1237,11 @@ def handle(op: str, host: dict, args: dict):
             r.get("outboundTag") == "dns_out" and str(r.get("port")) == "53" for r in runtime["routing"]["rules"]
         )
     if op == "attach_existing_node":
-        return attach_existing_node(host, master_ip=args["master_ip"], token_name=args.get("token_name", ""))
+        return attach_existing_node(host, master_ip=args["master_ip"])
+    if op == "confirm_existing_node":
+        return confirm_existing_node(args["master_ip"], args["slot"])
     if op == "detach_existing_node":
-        return detach_existing_node(host, master_ip=args["master_ip"])
+        return detach_existing_node(host, master_ip=args["master_ip"], remove_rule=args.get("remove_rule", True))
     if op == "inspect":
         return inspect_host(host, lab=lab, has_bot=bool(args.get("has_bot")))
     if op == "packages":
