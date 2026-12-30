@@ -74,7 +74,7 @@ def test_update_panel_credentials_partial(plan, monkeypatch):
     monkeypatch.setattr(deploy, "call", call)
     with pytest.raises(RuntimeError):
         deploy.update_panel_credentials(
-            plan, [plan["master"], plan["nodes"][0]], "newlogin", "secret123", lambda h: ("old", "")
+            plan, [plan["master"], plan["nodes"][0]], "newlogin", "secret123", lambda h: (h["login"], "old", "")
         )
     saved = deploy.STATE_DB.load_plan()
     assert saved["master"]["login"] == "newlogin"
