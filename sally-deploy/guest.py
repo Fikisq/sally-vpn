@@ -1162,8 +1162,9 @@ def confirm_existing_node(master_ip, slot):
         save(path, json.dumps(slots))
     elif slots.get("active") != slot or "pending" in slots:
         raise RuntimeError("Изменился ожидающий токен ноды")
-    _revoke_slots(retired)
+    warning = _revoke_slots(retired)
     save(path, json.dumps({"active": slot}))
+    return {"warning": warning} if warning else {}
 
 
 def _master_rule(master_ip, port):

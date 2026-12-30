@@ -507,10 +507,12 @@ def run_manage_menu(plan: dict) -> None:
                         plan = deploy.remove_node(plan, host["id"], wipe_host=wipe)
                     except (ValueError, RuntimeError, OSError) as exc:
                         print(f"  Ошибка · {exc}")
-                        if (wipe or model.is_existing_node(host)) and ask_yes(
-                            "Удалить ноду только с мастера без SSH? (Токен sally-node-sync-* и правило UFW на ноде останутся)",
-                            default=False,
-                        ):
+                        prompt = (
+                            "Удалить ноду только с мастера без SSH? (Токен sally-node-sync-* и правило UFW на ноде останутся)"
+                            if model.is_existing_node(host)
+                            else "Удалить ноду только с мастера без SSH? (Службы Sally на самой ноде останутся)"
+                        )
+                        if (wipe or model.is_existing_node(host)) and ask_yes(prompt, default=False):
                             plan = deploy.remove_node(plan, host["id"], wipe_host=False, force_local=True)
             elif choice == "7":
                 mode = ask("1 — Xray, 2 — все службы Sally, 0 — назад", "0")

@@ -717,7 +717,9 @@ def _register_existing(node, master_ip, lab, info):
 def _confirm_existing(node, master_ip, lab, db_id, info):
     probe_node(db_id)
     _restore_assignments(node, db_id, lab=lab)
-    call(node, "confirm_existing_node", master_ip=master_ip, lab=lab, slot=info["slot"])
+    res = call(node, "confirm_existing_node", master_ip=master_ip, lab=lab, slot=info["slot"])
+    if isinstance(res, dict) and res.get("warning"):
+        print(f"  Внимание ({node['id']}): {res['warning']}", flush=True)
 
 
 def install(
@@ -959,7 +961,7 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False, force_loca
         if ssh_targets:
             parallel(ssh_targets, lambda h: call(h, "preflight", lab=lab))
         if not cleaning:
-            preserve = model.is_existing_node(target) or not wipe_host
+            preserve = model.is_existing_node(target) or not wipe_host or force_local
             if not checkpoint:
                 links = _snapshot_assignments(node_rec["id"]) if node_rec and preserve else []
                 STATE_DB.save_plan(plan, step="remove:" + suffix, snapshot=(target, links))

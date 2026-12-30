@@ -1469,3 +1469,40 @@ def test_sync_slots_stored_in_state_dir_migrates_legacy_and_warns_without_sqlite
     res = guest.detach_existing_node(node, master_ip="203.0.113.10", remove_rule=False)
     assert tok_name in res.get("warning", "")
     assert not path.exists()
+
+    # confirm_existing_node also propagates warning when SQLite DB is absent
+    old_tok = "sally-node-sync-" + "b" * 32
+    new_tok = "sally-node-sync-" + "c" * 32
+    path.write_text(json.dumps({"active": old_tok, "pending": new_tok}), encoding="utf-8")
+    res_confirm = guest.confirm_existing_node("203.0.113.10", new_tok)
+    assert old_tok in res_confirm.get("warning", "")
+
+
+def test_remove_node_force_local_disables_sync_even_when_wipe_host_true(plan, monkeypatch):
+    api_calls = []
+
+    def fake_api(ep, payload=None):
+        api_calls.append((ep, payload))
+        if ep == "nodes/list":
+            return [{"id": 55, "name": "germany", "address": "germany.sally.test"}]
+        if ep == "inbounds/list":
+            return [{"id": 901, "nodeId": 55}]
+        if ep == "xray/":
+            return {"xraySetting": {"outbounds": [], "routing": {"rules": []}}, "testUrl": ""}
+        if ep == "server/status":
+            return {"xray": {"state": "running"}}
+        return {}
+
+    @deploy.contextlib.contextmanager
+    def fake_conns(*a, **k):
+        yield
+
+    monkeypatch.setattr(deploy, "connections", fake_conns)
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    monkeypatch.setattr(guest, "api", fake_api)
+
+    deploy.remove_node(plan, "germany", wipe_host=True, force_local=True)
+    endpoints = [ep for ep, _ in api_calls]
+    assert ("nodes/setEnable/55", {"enable": False}) in api_calls
+    assert endpoints.index("nodes/setEnable/55") < endpoints.index("inbounds/del/901")
