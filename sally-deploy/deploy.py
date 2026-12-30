@@ -719,18 +719,23 @@ def install(
                 panel_token=bot_panel_token,
                 start=False,
             )
-            node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
-            node_db_ids = {
-                n["id"]: _register_node(n, panels[n["id"]]["node_sync_token"], lab=lab, path=panels[n["id"]].get("web_base_path", "/"))
-                for n in nodes
-            }
-            _wait_nodes_online(node_db_ids)
-            for n in nodes:
-                _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
+            try:
+                node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
+                node_db_ids = {
+                    n["id"]: _register_node(n, panels[n["id"]]["node_sync_token"], lab=lab, path=panels[n["id"]].get("web_base_path", "/"))
+                    for n in nodes
+                }
+                _wait_nodes_online(node_db_ids)
+                for n in nodes:
+                    _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
 
-            STATE_DB.record_step(run_id, "cascades_and_failover")
-            _sync_master_cascades(plan, node_xray)
-            sync_sally_failover_profile(plan)
+                STATE_DB.record_step(run_id, "cascades_and_failover")
+                _sync_master_cascades(plan, node_xray)
+                sync_sally_failover_profile(plan)
+            except Exception as exc:
+                if bot_host_id and not bot_build.done():
+                    print(f"Ошибка настройки инфраструктуры — {exc}. Ожидаю завершения сборки бота без запуска.", flush=True)
+                raise
 
             bot_target = bot_build.result()
         if bot_target is not None:
@@ -940,7 +945,15 @@ def changed_transport(node, inbound, transport):
     return ib
 
 
-def sync_transport(node, db_id, ib, *, restore_outbound=None):
+def _cascade_index(tpl, node):
+    tag = "cascade-" + node["id"]
+    for idx, outbound in enumerate(tpl.get("outbounds") or []):
+        if outbound.get("tag") == tag:
+            return idx
+    raise RuntimeError(f"На мастере не найден {tag}. Проверьте конфигурацию каскада.")
+
+
+def sync_transport(node, db_id, ib, *, restore_outbound=None) -> None:
     probe_node(db_id)
     stream = ib["streamSettings"]
     network = stream["network"]
@@ -959,17 +972,13 @@ def sync_transport(node, db_id, ib, *, restore_outbound=None):
     else:
         raise RuntimeError("На мастере не обновился транспорт")
     if not node.get("cascade_domain"):
-        return None
+        return
     tpl, test_url = guest.read_xray()
-    tag = "cascade-" + node["id"]
-    idx = next((i for i, o in enumerate(tpl["outbounds"]) if o.get("tag") == tag), None)
-    if idx is None:
-        raise RuntimeError("Не найден " + tag)
-    original = copy.deepcopy(tpl["outbounds"][idx])
+    idx = _cascade_index(tpl, node)
     if restore_outbound is not None:
         tpl["outbounds"][idx] = copy.deepcopy(restore_outbound)
         guest.write_xray(tpl, test_url)
-        return original
+        return
     outbound = tpl["outbounds"][idx]
     settings = outbound["settings"]
     user = settings["vnext"][0]["users"][0] if "vnext" in settings else settings
@@ -989,16 +998,14 @@ def sync_transport(node, db_id, ib, *, restore_outbound=None):
     outbound["streamSettings"] = out_stream
     user["flow"] = updated["settings"]["flow"]
     guest.write_xray(tpl, test_url)
-    return original
 
 
 def _snapshot_cascade_outbound(node):
     if not node.get("cascade_domain"):
         return None
     tpl, _ = guest.read_xray()
-    tag = "cascade-" + node["id"]
-    found = next((o for o in tpl.get("outbounds") or [] if o.get("tag") == tag), None)
-    return copy.deepcopy(found) if found is not None else None
+    idx = _cascade_index(tpl, node)
+    return copy.deepcopy(tpl["outbounds"][idx])
 
 
 def switch_node_transport(plan, node, transport):

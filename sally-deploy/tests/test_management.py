@@ -2,6 +2,7 @@ import copy
 import json
 import ssl
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -220,7 +221,7 @@ def test_sync_normalized_cascade(flat, plan, monkeypatch):
     )
     monkeypatch.setattr(guest, "read_xray", lambda: ({"outbounds": [outbound]}, "test"))
     monkeypatch.setattr(guest, "write_xray", lambda *a: None)
-    deploy.sync_transport(node, 1, ib)
+    assert deploy.sync_transport(node, 1, ib) is None
     assert user == {"id": "keep", "flow": ""}
     assert outbound["streamSettings"]["xhttpSettings"]["path"] == "/path"
 
@@ -579,7 +580,20 @@ def test_install_does_not_start_bot_when_cascades_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "_register_node", lambda *a, **k: 1)
     monkeypatch.setattr(deploy, "_wait_nodes_online", lambda ids: None)
     monkeypatch.setattr(deploy, "_ensure_node_inbounds_on_master", lambda *a, **k: {})
-    monkeypatch.setattr(deploy, "_sync_master_cascades", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cascade boom")))
+    building = threading.Event()
+    notified = threading.Event()
+    seen = []
+
+    def fail_cascades(*args):
+        assert building.wait(3)
+        raise RuntimeError("cascade boom")
+
+    def record_message(message, **kwargs):
+        if "cascade boom" in message and "сборк" in message and kwargs.get("flush"):
+            notified.set()
+
+    monkeypatch.setattr(deploy, "print", record_message, raising=False)
+    monkeypatch.setattr(deploy, "_sync_master_cascades", fail_cascades)
     monkeypatch.setattr(deploy, "package_bot_bundle", lambda root: b"tgz")
     monkeypatch.setattr(guest, "create_bot_api_token", lambda: "tok-1")
 
@@ -592,6 +606,9 @@ def test_install_does_not_start_bot_when_cascades_fail(tmp_path, monkeypatch):
 
     def fake_call(host, op, **args):
         ops.append((op, args.get("start")))
+        if op == "deploy_bot":
+            building.set()
+            seen.append(notified.wait(3))
         if op == "panel":
             return {"web_base_path": "/main/", "node_sync_token": "sync"}
         if op == "web":
@@ -609,3 +626,30 @@ def test_install_does_not_start_bot_when_cascades_fail(tmp_path, monkeypatch):
         )
     assert ("deploy_bot", False) in ops
     assert not any(op == "start_bot" for op, _ in ops)
+    assert deploy.STATE_DB.load_plan() is None
+    assert seen == [True], "Ошибка должна появиться до завершения сборки"
+
+
+def test_missing_cascade_stops_before_writes(plan, monkeypatch):
+    node = plan["nodes"][0]
+    ib = templates.build_vless_tcp_inbound(node, private_key="key", public_key="pub", short_ids=["aa"])
+    calls = []
+
+    def call(host, op, **args):
+        calls.append(op)
+        return args.get("inbound", ib)
+
+    monkeypatch.setattr(deploy, "call", call)
+    monkeypatch.setattr(deploy, "node_record", lambda n: {"id": 11})
+    monkeypatch.setattr(guest, "read_xray", lambda: ({"outbounds": [{"tag": "direct"}]}, "test"))
+    monkeypatch.setattr(deploy, "sync_transport", lambda *a, **kw: pytest.fail("unexpected sync"))
+    with pytest.raises(RuntimeError, match="cascade-germany"):
+        deploy.switch_node_transport(plan, node, "xhttp")
+    assert "update_vless" not in calls
+    assert not deploy.STATE_DB.path.exists()
+    assert node["transport"] == "tcp"
+
+
+def test_snapshot_without_cascade_skips_master_template(monkeypatch):
+    monkeypatch.setattr(guest, "read_xray", lambda: pytest.fail("unexpected template read"))
+    assert deploy._snapshot_cascade_outbound({"id": "de", "cascade_domain": ""}) is None
