@@ -410,15 +410,22 @@ def run_manage_menu(plan: dict) -> None:
             step, saved = checkpoint
             label = "всей инфраструктуры" if step == "uninstall" else "ноды " + step.split(":")[1]
             print(f"Не завершено удаление {label}. Проверьте доступ по SSH.")
-            if ask("1 — продолжить удаление, 0 — выход", "0") != "1":
+            action = ask("1 — продолжить по SSH, 2 — завершить только на мастере (принудительно), 0 — выход", "0")
+            if action not in ("1", "2"):
+                return
+            force_local = action == "2"
+            if force_local and not ask_yes(
+                "Токены sally-node-sync-* и правило UFW на недоступной ноде останутся — удалите их вручную, если сервер жив. Продолжить?",
+                default=False,
+            ):
                 return
             try:
                 if step == "uninstall":
-                    deploy.uninstall(saved)
+                    deploy.uninstall(saved, force_local=force_local)
                     shortcut(saved["lab"], remove=True)
                 else:
                     _, nid, wipe = step.split(":")
-                    deploy.remove_node(saved, nid, wipe_host=wipe == "1")
+                    deploy.remove_node(saved, nid, wipe_host=wipe == "1", force_local=force_local)
                 print("Удаление завершено.")
             except (ValueError, RuntimeError, OSError) as exc:
                 print(f"Ошибка · {exc}")
@@ -447,7 +454,13 @@ def run_manage_menu(plan: dict) -> None:
                 else:
                     print("  Будут удалены панели, бот и службы Sally на всех серверах.")
                 if ask("Для подтверждения введите DELETE") == "DELETE":
-                    deploy.uninstall(plan)
+                    try:
+                        deploy.uninstall(plan)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        print(f"  Ошибка · {exc}")
+                        if not ask_yes("Завершить удаление локально на мастере, пропустив недоступные ноды?", default=False):
+                            continue
+                        deploy.uninstall(plan, force_local=True)
                     shortcut(plan["lab"], remove=True)
                     return
                 continue
@@ -490,7 +503,15 @@ def run_manage_menu(plan: dict) -> None:
                 else:
                     wipe = ask_yes("Удалить службы Sally на самой ноде?")
                 if ask_yes(f"Подтвердить удаление {host['id']}?"):
-                    plan = deploy.remove_node(plan, host["id"], wipe_host=wipe)
+                    try:
+                        plan = deploy.remove_node(plan, host["id"], wipe_host=wipe)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        print(f"  Ошибка · {exc}")
+                        if (wipe or model.is_existing_node(host)) and ask_yes(
+                            "Удалить ноду только с мастера без SSH? (Токен sally-node-sync-* и правило UFW на ноде останутся)",
+                            default=False,
+                        ):
+                            plan = deploy.remove_node(plan, host["id"], wipe_host=False, force_local=True)
             elif choice == "7":
                 mode = ask("1 — Xray, 2 — все службы Sally, 0 — назад", "0")
                 if mode in ("1", "2"):

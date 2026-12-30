@@ -1106,8 +1106,11 @@ def _check_xui_db_readonly(db_path: Path) -> None:
 
 
 def _sync_slots(master_ip):
-    path = ETC_XUI / f"sally-sync-{ipaddress.IPv4Address(master_ip)}.json"
-    slots = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    fname = f"sally-sync-{ipaddress.IPv4Address(master_ip)}.json"
+    path = STATE / fname
+    legacy = ETC_XUI / fname
+    src = path if path.exists() else (legacy if legacy.exists() else None)
+    slots = json.loads(src.read_text(encoding="utf-8")) if src else {}
     if not isinstance(slots, dict) or set(slots) - {"active", "pending", "retired", "db_id"}:
         raise RuntimeError("Некорректный файл имён токенов Sally")
     retired = slots.get("retired", [])
@@ -1118,16 +1121,26 @@ def _sync_slots(master_ip):
         raise RuntimeError("Некорректное имя токена Sally")
     if len(set(names)) != len(names):
         raise RuntimeError("Повтор имени токена Sally")
+    if src == legacy:
+        save(path, json.dumps(slots))
+        legacy.unlink(missing_ok=True)
     return path, slots
 
 
-def _revoke_slots(names):
+def _revoke_slots(names) -> str:
     if not names:
-        return
+        return ""
+    db_path = ETC_XUI / "x-ui.db"
+    if not db_path.is_file():
+        return "Не найдена SQLite-база 3x-ui; удалите токены вручную в панели: " + ", ".join(names)
     # 3x-ui 3.13 CLI has no revoke operation. Match only recorded names and scope.
-    uri = f"file:{(ETC_XUI / 'x-ui.db').as_posix()}?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
-        db.executemany("DELETE FROM api_tokens WHERE name=? AND scope='node-sync'", [(name,) for name in names])
+    uri = f"file:{db_path.as_posix()}?mode=rw"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=15)) as db, db:
+            db.executemany("DELETE FROM api_tokens WHERE name=? AND scope='node-sync'", [(name,) for name in names])
+    except sqlite3.OperationalError as exc:
+        return f"Не удалось отозвать токены в SQLite ({exc}); удалите вручную: {', '.join(names)}"
+    return ""
 
 
 def registered_existing_node(master_ip, slot, db_id):
@@ -1234,10 +1247,10 @@ def attach_existing_node(node: dict, *, master_ip: str) -> dict:
     return {**info, "node_sync_token": match[1], "slot": slots["pending"]}
 
 
-def detach_existing_node(node: dict, *, master_ip: str, remove_rule: bool = True):
+def detach_existing_node(node: dict, *, master_ip: str, remove_rule: bool = True) -> dict:
     path, slots = _sync_slots(master_ip)
     names = [slots[k] for k in ("active", "pending") if k in slots]
-    _revoke_slots(names + slots.get("retired", []))
+    warning = _revoke_slots(names + slots.get("retired", []))
     path.unlink(missing_ok=True)
     port = node["ports"]["panel"]
     if remove_rule and _master_rule(master_ip, port) == "owned":
@@ -1245,6 +1258,7 @@ def detach_existing_node(node: dict, *, master_ip: str, remove_rule: bool = True
             "port", str(port), "proto", "tcp")
         if _master_rule(master_ip, port) == "owned":
             raise RuntimeError("Не удалось удалить правило UFW Sally")
+    return {"warning": warning} if warning else {}
 
 
 def handle(op: str, host: dict, args: dict):

@@ -1207,10 +1207,14 @@ def test_menu_resume_preserves_cleanup_choice(plan, monkeypatch):
     deploy.STATE_DB.save_plan(plan)
     deploy.STATE_DB.save_plan(plan, step="cleanup:germany:1")
     calls = []
-    monkeypatch.setattr(deploy, "remove_node", lambda p, nid, wipe_host: calls.append((nid, wipe_host)))
+    monkeypatch.setattr(
+        deploy,
+        "remove_node",
+        lambda p, nid, wipe_host=False, force_local=False: calls.append((nid, wipe_host, force_local)),
+    )
     monkeypatch.setattr("builtins.input", lambda prompt: "1" if "продолжить" in prompt.lower() else "0")
     sally.run_manage_menu(plan)
-    assert calls == [("germany", True)]
+    assert calls == [("germany", True, False)]
 
 
 def test_detach_retry_preserves_first_snapshot(plan, monkeypatch):
@@ -1341,3 +1345,127 @@ def test_master_cascade_conflict_and_repair(plan, monkeypatch):
     monkeypatch.setattr(guest, "api", lambda ep, data: record.update(data))
     assert deploy._cascade_identity(node, 97, lab=True) == key
     assert record["inboundIds"] == [97]
+
+
+def test_remove_node_force_local_unblocks_dead_existing_node_and_stuck_checkpoint(plan, monkeypatch):
+    ext = model.make_node(
+        node_id="dead_ext",
+        ip="192.168.128.44",
+        domain="dead.sally.test",
+        name="192.168.128.44",
+        ssh_key="/root/.ssh/sally_lab",
+        ports={"panel": 60256},
+        mode="existing",
+    )
+    plan_ext = model.add_node_to_plan(plan, ext)
+    deploy.STATE_DB.save_plan(plan_ext)
+    ssh_seen = []
+
+    @deploy.contextlib.contextmanager
+    def fake_conns(nodes, **k):
+        ssh_seen.extend(n["id"] for n in nodes)
+        yield
+
+    monkeypatch.setattr(deploy, "connections", fake_conns)
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    monkeypatch.setattr(guest, "api", lambda ep, *a: [] if ep in ("inbounds/list", "nodes/list") else {})
+
+    # 1. Direct force_local removes dead external node without SSH to it
+    updated = deploy.remove_node(plan_ext, "dead_ext", wipe_host=False, force_local=True)
+    assert "dead_ext" not in ssh_seen
+    assert "dead_ext" not in [n["id"] for n in updated["nodes"]]
+    assert deploy.STATE_DB.pending_removal() is None
+
+    # 2. Stuck cleanup checkpoint can also be cleared via force_local without SSH
+    ssh_seen.clear()
+    deploy.STATE_DB.save_plan(plan_ext, step="cleanup:dead_ext:1")
+    updated2 = deploy.remove_node(plan_ext, "dead_ext", wipe_host=False, force_local=True)
+    assert ssh_seen == []
+    assert "dead_ext" not in [n["id"] for n in updated2["nodes"]]
+    assert deploy.STATE_DB.pending_removal() is None
+
+
+def test_uninstall_force_local_skips_unreachable_nodes_and_tears_down_master(plan, monkeypatch):
+    ext = model.make_node(
+        node_id="dead_ext",
+        ip="192.168.128.45",
+        domain="dead2.sally.test",
+        name="192.168.128.45",
+        ssh_key="/root/.ssh/sally_lab",
+        mode="existing",
+    )
+    plan_ext = model.add_node_to_plan(plan, ext)
+    deploy.STATE_DB.save_plan(plan_ext)
+    torn_down = []
+
+    @deploy.contextlib.contextmanager
+    def fake_conns(nodes, **k):
+        if any(n["id"] == "dead_ext" for n in nodes):
+            raise RuntimeError("SSH unreachable")
+        yield
+
+    monkeypatch.setattr(deploy, "connections", fake_conns)
+    monkeypatch.setattr(deploy, "call", lambda h, op, **k: torn_down.append((h["id"], op)))
+
+    deploy.uninstall(plan_ext, force_local=True)
+    assert ("master", "teardown") in torn_down
+    assert deploy.STATE_DB.load_plan() is None
+
+
+def test_restore_assignments_skips_deleted_client_and_restores_others(plan, monkeypatch):
+    node = plan["nodes"][0]
+    alive = {"email": "alive", "id": 10, "uuid": "uuid-alive", "enable": True}
+    gone = {"email": "deleted", "id": 11, "uuid": "uuid-deleted", "enable": True}
+    links = [
+        {"tag": "in-443-tcp", "port": 443, "protocol": "vless", "email": gone["email"],
+         "fingerprint": guest.client_fingerprint(gone, "vless"), "client_id": 11, "enabled": True, "inbound_id": 1},
+        {"tag": "in-443-tcp", "port": 443, "protocol": "vless", "email": alive["email"],
+         "fingerprint": guest.client_fingerprint(alive, "vless"), "client_id": 10, "enabled": True, "inbound_id": 1},
+    ]
+    deploy.STATE_DB.save_plan(plan, step="remove:germany:0", snapshot=(node, links))
+    alive_rec = {"client": alive, "inboundIds": []}
+    attached = []
+
+    def api(ep, payload=None):
+        if ep == "inbounds/list":
+            return [{"id": 88, "nodeId": 7, "port": 443, "protocol": "vless", "tag": "n7-in-443-tcp"}]
+        if ep == "clients/get?email=deleted":
+            raise RuntimeError("Obtain (record not found)")
+        if ep == "clients/get?email=alive":
+            return alive_rec
+        attached.append((ep, payload))
+        alive_rec["inboundIds"] = payload["inboundIds"]
+        return {}
+
+    monkeypatch.setattr(guest, "api", api)
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: links)
+    deploy._restore_assignments(node, 7, lab=True)
+    assert attached == [("clients/alive/attach", {"inboundIds": [88]})]
+
+
+def test_sync_slots_stored_in_state_dir_migrates_legacy_and_warns_without_sqlite(tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    etc_dir = tmp_path / "etc-x-ui"
+    state_dir.mkdir()
+    etc_dir.mkdir()
+    monkeypatch.setattr(guest, "STATE", state_dir)
+    monkeypatch.setattr(guest, "ETC_XUI", etc_dir)
+    monkeypatch.setattr(guest.shutil, "which", lambda cmd: None)
+
+    tok_name = "sally-node-sync-" + "a" * 32
+    legacy = etc_dir / "sally-sync-203.0.113.10.json"
+    legacy.write_text(json.dumps({"active": tok_name}), encoding="utf-8")
+
+    path, slots = guest._sync_slots("203.0.113.10")
+    assert path == state_dir / "sally-sync-203.0.113.10.json"
+    assert path.is_file()
+    assert not legacy.exists()
+    assert slots == {"active": tok_name}
+
+    node = model.make_node(
+        node_id="fi", ip="198.51.100.20", domain="fi.example.com", name="198.51.100.20", mode="existing"
+    )
+    res = guest.detach_existing_node(node, master_ip="203.0.113.10", remove_rule=False)
+    assert tok_name in res.get("warning", "")
+    assert not path.exists()

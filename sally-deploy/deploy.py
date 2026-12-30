@@ -920,7 +920,9 @@ def _restore_assignments(node, db_id, *, lab):
         mirror = mirrors[key(row)]
         if not mirror.get("enable", True):
             continue
-        record = guest.get_client(row["email"])
+        record = guest.find_service_client(row["email"])
+        if record is None:
+            continue
         client = record["client"]
         if (client["id"] == row["client_id"] and client["email"] == row["email"]
                 and client["enable"] and mirror["id"] not in record["inboundIds"]
@@ -928,13 +930,16 @@ def _restore_assignments(node, db_id, *, lab):
             guest.attach_client(row["email"], mirror["id"])
 
 
-def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
+def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False, force_local: bool = False) -> dict:
     checkpoint = STATE_DB.pending_removal()
     suffix = f"{node_id}:{int(wipe_host)}"
     cleaning = False
     if checkpoint:
         step, plan = checkpoint
-        if step not in ("remove:" + suffix, "cleanup:" + suffix):
+        if force_local:
+            if not step.startswith((f"remove:{node_id}:", f"cleanup:{node_id}:")):
+                raise RuntimeError("Сначала завершите начатое удаление")
+        elif step not in ("remove:" + suffix, "cleanup:" + suffix):
             raise RuntimeError("Сначала завершите начатое удаление")
         cleaning = step.startswith("cleanup:")
     target = next((n for n in plan["nodes"] if n["id"] == node_id), None)
@@ -945,13 +950,14 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
     master = updated["master"]
     remaining_managed, _ = model.split_nodes(updated["nodes"])
 
-    remote_cleanup = wipe_host or model.is_existing_node(target)
+    remote_cleanup = (not force_local) and (wipe_host or model.is_existing_node(target))
     ssh_targets = [] if cleaning else remaining_managed.copy()
     if remote_cleanup:
         ssh_targets.append(target)
     with connections(ssh_targets, lab=lab):
         node_rec = None if cleaning else _find_node(target)
-        parallel(ssh_targets, lambda h: call(h, "preflight", lab=lab))
+        if ssh_targets:
+            parallel(ssh_targets, lambda h: call(h, "preflight", lab=lab))
         if not cleaning:
             preserve = model.is_existing_node(target) or not wipe_host
             if not checkpoint:
@@ -960,10 +966,13 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
             _remove_from_master(target, node_rec, updated, preserve)
             if remote_cleanup:
                 STATE_DB.save_plan(plan, step="cleanup:" + suffix)
-        if model.is_existing_node(target):
-            call(target, "detach_existing_node", master_ip=master["ip"], remove_rule=wipe_host, lab=lab)
-        elif wipe_host:
-            call(target, "teardown", lab=lab)
+        if remote_cleanup:
+            if model.is_existing_node(target):
+                res = call(target, "detach_existing_node", master_ip=master["ip"], remove_rule=wipe_host, lab=lab)
+                if isinstance(res, dict) and res.get("warning"):
+                    print(f"  Внимание ({target['id']}): {res['warning']}", flush=True)
+            elif wipe_host:
+                call(target, "teardown", lab=lab)
         STATE_DB.save_plan(updated)
     return updated
 
@@ -1002,7 +1011,7 @@ def _remove_from_master(target, node_rec, updated, preserve):
     parallel([master, *managed], lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
 
 
-def uninstall(plan: dict) -> None:
+def uninstall(plan: dict, *, force_local: bool = False) -> None:
     checkpoint = STATE_DB.pending_removal()
     if checkpoint:
         step, plan = checkpoint
@@ -1010,6 +1019,22 @@ def uninstall(plan: dict) -> None:
             raise RuntimeError("Сначала завершите удаление ноды")
     lab, master = plan["lab"], plan["master"]
     managed, external = model.split_nodes(plan["nodes"])
+    if force_local:
+        STATE_DB.save_plan(plan, step="uninstall")
+        for host in external + managed:
+            try:
+                with connections([host], lab=lab):
+                    if model.is_existing_node(host):
+                        call(host, "detach_existing_node", master_ip=master["ip"], lab=lab)
+                    else:
+                        call(host, "teardown", lab=lab)
+            except (RuntimeError, OSError) as exc:
+                print(f"  Пропущена недоступная нода {host['id']}: {exc}", flush=True)
+            plan = model.remove_node_from_plan(plan, host["id"])
+            STATE_DB.save_plan(plan, step="uninstall")
+        call(master, "teardown", lab=lab)
+        STATE_DB.clear()
+        return
     with connections(plan["nodes"], lab=lab):
         parallel(plan["nodes"], lambda h: call(h, "preflight", lab=lab))
         STATE_DB.save_plan(plan, step="uninstall")
