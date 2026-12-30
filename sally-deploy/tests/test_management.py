@@ -211,18 +211,17 @@ def test_sync_normalized_cascade(flat, plan, monkeypatch):
         node, private_key="key", public_key="pub", short_ids=["aa"], xhttp_path="/path"
     )
     ib["nodeId"] = 1
-    user = {"id": "keep", "flow": "xtls-rprx-vision"}
-    outbound = {
-        "tag": "cascade-germany",
-        "settings": user if flat else {"vnext": [{"users": [user]}]},
-    }
+    outbound = templates.build_cascade_outbound(node, client_uuid="keep", public_key="pub", short_id="aa")
+    user = outbound["settings"]
+    if not flat:
+        server = {"address": user.pop("address"), "port": user.pop("port"), "users": [user]}
+        outbound["settings"] = {"vnext": [server]}
     monkeypatch.setattr(
         guest, "api", lambda ep, *a: [ib] if ep == "inbounds/list" else {"status": "online"}
     )
-    monkeypatch.setattr(guest, "read_xray", lambda: ({"outbounds": [outbound]}, "test"))
-    monkeypatch.setattr(guest, "write_xray", lambda *a: None)
     assert deploy.sync_transport(node, 1, ib) is None
-    assert user == {"id": "keep", "flow": ""}
+    deploy._set_cascade_transport(node, outbound, ib)
+    assert user["id"] == "keep" and user["flow"] == ""
     assert outbound["streamSettings"]["xhttpSettings"]["path"] == "/path"
 
 
@@ -476,7 +475,8 @@ def test_public_url_includes_non_standard_entry_port(plan, monkeypatch, capsys):
     assert seen[0]["subscription_base"] == "https://master.sally.test:4443/sub/"
 
 
-def test_switch_node_transport_restores_exact_outbound_when_write_xray_fails(plan, monkeypatch):
+@pytest.mark.parametrize("edit", ["none", "before", "sockopt", "conflict", "node_error"])
+def test_switch_node_transport_restores_exact_outbound_when_write_xray_fails(plan, monkeypatch, edit):
     node = plan["nodes"][0]
     ib_old = templates.build_vless_tcp_inbound(node, private_key="key", public_key="pub", short_ids=["aa"])
     ib_old["id"] = 10
@@ -494,6 +494,10 @@ def test_switch_node_transport_restores_exact_outbound_when_write_xray_fails(pla
             updated = copy.deepcopy(args["inbound"])
             updated["nodeId"] = 11
             current_ib[0] = updated
+            if edit in ("before", "node_error") and updated["streamSettings"]["network"] == "xhttp":
+                tpl_state["outbounds"][0]["streamSettings"]["sockopt"] = {"mark": 42}
+                if edit == "node_error":
+                    raise RuntimeError("node reply lost")
             return copy.deepcopy(updated)
         return {}
 
@@ -508,11 +512,31 @@ def test_switch_node_transport_restores_exact_outbound_when_write_xray_fails(pla
         tpl_state["outbounds"] = copy.deepcopy(tpl["outbounds"])
         writes.append(copy.deepcopy(tpl["outbounds"][0]))
         if len(writes) == 1:
+            stream = tpl_state["outbounds"][0]["streamSettings"]
+            if edit == "sockopt":
+                stream["sockopt"] = {"mark": 42}
+            if edit == "conflict":
+                stream["xhttpSettings"]["path"] = "/manual"
             raise RuntimeError("xray restart lost reply")
 
     monkeypatch.setattr(guest, "write_xray", flaky_write)
-    with pytest.raises(RuntimeError, match="xray restart lost reply"):
+    expected = {
+        "node_error": "node reply lost",
+        "before": "cascade-germany",
+        "conflict": "xhttpSettings",
+    }.get(edit, "xray restart lost reply")
+    with pytest.raises(RuntimeError, match=expected):
         deploy.switch_node_transport(plan, node, "xhttp")
+    assert current_ib[0] == ib_old
+    assert deploy.STATE_DB.load_plan() is None
+    if edit == "conflict":
+        assert len(writes) == 1
+        assert tpl_state["outbounds"][0]["streamSettings"]["xhttpSettings"]["path"] == "/manual"
+        return
+    if edit in ("node_error", "before"):
+        assert not writes
+    if edit != "none":
+        orig_outbound["streamSettings"]["sockopt"] = {"mark": 42}
     assert tpl_state["outbounds"][0] == orig_outbound
 
 
@@ -630,7 +654,12 @@ def test_install_does_not_start_bot_when_cascades_fail(tmp_path, monkeypatch):
     assert seen == [True], "Ошибка должна появиться до завершения сборки"
 
 
-def test_missing_cascade_stops_before_writes(plan, monkeypatch):
+@pytest.mark.parametrize("bad", [
+    [], [{"protocol": "freedom", "settings": {}}],
+    [{"settings": {"vnext": []}}], [{"settings": {"vnext": [{"users": []}]}}],
+    [{"settings": {"id": ""}}], [{"streamSettings": None}], [{}, {}],
+])
+def test_missing_cascade_stops_before_writes(plan, monkeypatch, bad):
     node = plan["nodes"][0]
     ib = templates.build_vless_tcp_inbound(node, private_key="key", public_key="pub", short_ids=["aa"])
     calls = []
@@ -641,7 +670,9 @@ def test_missing_cascade_stops_before_writes(plan, monkeypatch):
 
     monkeypatch.setattr(deploy, "call", call)
     monkeypatch.setattr(deploy, "node_record", lambda n: {"id": 11})
-    monkeypatch.setattr(guest, "read_xray", lambda: ({"outbounds": [{"tag": "direct"}]}, "test"))
+    ob = templates.build_cascade_outbound(node, client_uuid="u", public_key="p", short_id="aa")
+    rows = [{"tag": "direct"}, *[{**ob, **patch} for patch in bad]]
+    monkeypatch.setattr(guest, "read_xray", lambda: ({"outbounds": rows}, "test"))
     monkeypatch.setattr(deploy, "sync_transport", lambda *a, **kw: pytest.fail("unexpected sync"))
     with pytest.raises(RuntimeError, match="cascade-germany"):
         deploy.switch_node_transport(plan, node, "xhttp")
@@ -653,3 +684,25 @@ def test_missing_cascade_stops_before_writes(plan, monkeypatch):
 def test_snapshot_without_cascade_skips_master_template(monkeypatch):
     monkeypatch.setattr(guest, "read_xray", lambda: pytest.fail("unexpected template read"))
     assert deploy._snapshot_cascade_outbound({"id": "de", "cascade_domain": ""}) is None
+
+
+def test_parallel_reports_error_before_slow_host_finishes(monkeypatch):
+    notified = threading.Event()
+    seen = []
+
+    def report(message, **kwargs):
+        if "fast" in message and "failed" in message and kwargs.get("flush"):
+            notified.set()
+
+    def work(host):
+        if host["id"] == "fast":
+            raise RuntimeError("failed")
+        seen.append(notified.wait(2))
+        raise RuntimeError("second failure")
+
+    monkeypatch.setattr(deploy, "print", report, raising=False)
+    with pytest.raises(RuntimeError) as err:
+        deploy.parallel([{"id": "slow"}, {"id": "fast"}], work)
+    assert seen == [True]
+    assert "fast: failed" in str(err.value)
+    assert "slow: second failure" in str(err.value)

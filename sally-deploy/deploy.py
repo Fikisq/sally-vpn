@@ -145,6 +145,7 @@ def parallel(hosts: list[dict], work) -> dict:
                 out[nid] = fut.result()
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{nid}: {exc}")
+                print(f"Ошибка на сервере {errors[-1]}", flush=True)
     if errors:
         raise RuntimeError("\n".join(errors))
     return out
@@ -945,15 +946,42 @@ def changed_transport(node, inbound, transport):
     return ib
 
 
-def _cascade_index(tpl, node):
+def _cascade_user(outbound):
+    """Validate both flat and legacy single-user VLESS outbounds."""
+    try:
+        if outbound["protocol"] != "vless":
+            raise ValueError
+        stream = outbound["streamSettings"]
+        if stream["network"] not in ("tcp", "xhttp") or stream["security"] != "reality":
+            raise ValueError
+        if not isinstance(stream["realitySettings"], dict):
+            raise TypeError
+        settings = outbound["settings"]
+        if "vnext" in settings:
+            (server,) = settings["vnext"]
+            (user,) = server["users"]
+        else:
+            server = user = settings
+        if not isinstance(server["address"], str) or not server["address"].strip():
+            raise ValueError
+        if type(server["port"]) is not int or not 1 <= server["port"] <= 65535:
+            raise ValueError
+        if not isinstance(user["id"], str) or not user["id"].strip():
+            raise ValueError
+        return user
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"Некорректный каскад {outbound['tag']}. Проверьте VLESS и REALITY.") from exc
+
+
+def _cascade(tpl, node):
     tag = "cascade-" + node["id"]
-    for idx, outbound in enumerate(tpl.get("outbounds") or []):
-        if outbound.get("tag") == tag:
-            return idx
-    raise RuntimeError(f"На мастере не найден {tag}. Проверьте конфигурацию каскада.")
+    matches = [o for o in tpl.get("outbounds") or [] if isinstance(o, dict) and o.get("tag") == tag]
+    if len(matches) != 1:
+        raise RuntimeError(f"На мастере ожидался один {tag}, найдено {len(matches)}. Проверьте каскад.")
+    return matches[0]
 
 
-def sync_transport(node, db_id, ib, *, restore_outbound=None) -> None:
+def sync_transport(node, db_id, ib) -> None:
     probe_node(db_id)
     stream = ib["streamSettings"]
     network = stream["network"]
@@ -971,41 +999,66 @@ def sync_transport(node, db_id, ib, *, restore_outbound=None) -> None:
         time.sleep(1)
     else:
         raise RuntimeError("На мастере не обновился транспорт")
-    if not node.get("cascade_domain"):
-        return
-    tpl, test_url = guest.read_xray()
-    idx = _cascade_index(tpl, node)
-    if restore_outbound is not None:
-        tpl["outbounds"][idx] = copy.deepcopy(restore_outbound)
-        guest.write_xray(tpl, test_url)
-        return
-    outbound = tpl["outbounds"][idx]
-    settings = outbound["settings"]
-    user = settings["vnext"][0]["users"][0] if "vnext" in settings else settings
-    rs = stream["realitySettings"]
-    updated = templates.build_cascade_outbound(
-        {**node, "transport": network}, client_uuid=user["id"], public_key=rs["settings"]["publicKey"],
-        short_id=rs["shortIds"][0], xhttp_path=path,
-    )
-    out_stream = dict(outbound.get("streamSettings") or {})
-    out_stream["network"] = updated["streamSettings"]["network"]
-    out_stream.pop("tcpSettings", None)
-    out_stream.pop("xhttpSettings", None)
-    if "xhttpSettings" in updated["streamSettings"]:
-        out_stream["xhttpSettings"] = updated["streamSettings"]["xhttpSettings"]
-    out_stream.setdefault("security", updated["streamSettings"]["security"])
-    out_stream.setdefault("realitySettings", updated["streamSettings"]["realitySettings"])
-    outbound["streamSettings"] = out_stream
-    user["flow"] = updated["settings"]["flow"]
-    guest.write_xray(tpl, test_url)
 
 
 def _snapshot_cascade_outbound(node):
     if not node.get("cascade_domain"):
         return None
     tpl, _ = guest.read_xray()
-    idx = _cascade_index(tpl, node)
-    return copy.deepcopy(tpl["outbounds"][idx])
+    outbound = _cascade(tpl, node)
+    _cascade_user(outbound)
+    if outbound["streamSettings"]["network"] != node["transport"]:
+        raise RuntimeError(f"Транспорт {outbound['tag']} отличается от плана")
+    return copy.deepcopy(outbound)
+
+
+def _set_cascade_transport(node, outbound, ib):
+    user = _cascade_user(outbound)
+    stream = ib["streamSettings"]
+    rs = stream["realitySettings"]
+    updated = templates.build_cascade_outbound(
+        {**node, "transport": stream["network"]}, client_uuid=user["id"],
+        public_key=rs["settings"]["publicKey"], short_id=rs["shortIds"][0],
+        xhttp_path=stream.get("xhttpSettings", {}).get("path", ""),
+    )
+    out_stream = outbound["streamSettings"]
+    out_stream["network"] = stream["network"]
+    out_stream.pop("tcpSettings", None)
+    out_stream.pop("xhttpSettings", None)
+    if "xhttpSettings" in updated["streamSettings"]:
+        out_stream["xhttpSettings"] = updated["streamSettings"]["xhttpSettings"]
+    user["flow"] = updated["settings"]["flow"]
+
+
+def _restore_cascade(node, saved, attempted):
+    # A timeout may happen before or after 3x-ui commits. Undo only our fields.
+    tpl, url = guest.read_xray()
+    live = _cascade(tpl, node)
+    user = _cascade_user(live)
+    old_user = _cascade_user(saved)
+    if user["id"] != old_user["id"]:
+        raise RuntimeError(f"Сменился клиент {live['tag']}. Проверьте каскад вручную.")
+    fields = (
+        (live["streamSettings"], saved["streamSettings"], attempted["streamSettings"],
+         ("network", "tcpSettings", "xhttpSettings")),
+        (user, old_user, _cascade_user(attempted), ("flow",)),
+    )
+    missing = object()
+    changed = False
+    for current, old, new, keys in fields:
+        for key in keys:
+            before, after = old.get(key, missing), new.get(key, missing)
+            if before == after or current.get(key, missing) == before:
+                continue
+            if current.get(key, missing) != after:
+                raise RuntimeError(f"Конфликт в {live['tag']} ({key}). Проверьте каскад вручную.")
+            if before is missing:
+                current.pop(key)
+            else:
+                current[key] = before
+            changed = True
+    if changed:
+        guest.write_xray(tpl, url)
 
 
 def switch_node_transport(plan, node, transport):
@@ -1019,19 +1072,30 @@ def switch_node_transport(plan, node, transport):
             return
         new = changed_transport(node, old, transport)
         saved_outbound = _snapshot_cascade_outbound(node)
+        attempted = None
         try:
             result = call(node, "update_vless", lab=lab, inbound=new)
             if (result["streamSettings"]["network"] != transport
                     or result["streamSettings"]["realitySettings"] != old["streamSettings"]["realitySettings"]):
                 raise RuntimeError("Нода не приняла новый транспорт")
             sync_transport(node, db_id, result)
+            if saved_outbound is not None:
+                tpl, url = guest.read_xray()
+                outbound = _cascade(tpl, node)
+                if outbound != saved_outbound:
+                    raise RuntimeError(f"Каскад {outbound['tag']} изменён параллельно. Повторите операцию.")
+                _set_cascade_transport(node, outbound, result)
+                attempted = outbound
+                guest.write_xray(tpl, url)
             changed = copy.deepcopy(plan)
             next(n for n in changed["nodes"] if n["id"] == node["id"])["transport"] = transport
             STATE_DB.save_plan(changed)
         except Exception as exc:
             try:
                 call(node, "update_vless", lab=lab, inbound=old)
-                sync_transport(node, db_id, old, restore_outbound=saved_outbound)
+                sync_transport(node, db_id, old)
+                if attempted is not None:
+                    _restore_cascade(node, saved_outbound, attempted)
             except Exception as rollback:  # noqa: BLE001 - preserve both failures
                 raise RuntimeError(f"Не удалось подтвердить откат транспорта: {rollback}") from exc
             raise
