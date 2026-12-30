@@ -633,11 +633,12 @@ def _deploy_bot_if_enabled(
     bot_secrets: dict | None,
     web_base_path: str,
     panel_token: str = "",
-) -> None:
+    start: bool = True,
+) -> dict | None:
     bot_cfg = plan.get("bot") or {}
     bot_host_id = bot_cfg.get("host")
     if not bot_host_id:
-        return
+        return None
     lab = bool(plan.get("lab"))
     master = plan["master"]
     target = master if bot_host_id == "master" else next(n for n in plan["nodes"] if n["id"] == bot_host_id)
@@ -658,6 +659,7 @@ def _deploy_bot_if_enabled(
         "lab": lab,
         "panel_url": panel_url,
         "subscription_base": sub_base,
+        "start": start,
     }
     if not lab:
         if not bot_secrets:
@@ -666,6 +668,7 @@ def _deploy_bot_if_enabled(
         args["bot_token"] = bot_secrets["bot_token"]
         args["owner_id"] = int(bot_secrets["owner_id"])
     call(target, "deploy_bot", **args)
+    return target
 
 
 def install(
@@ -707,14 +710,14 @@ def install(
 
         STATE_DB.record_step(run_id, "nodes_xray_and_bot")
         bot_panel_token = guest.create_bot_api_token() if (bot_host_id and not lab) else ""
-        pool = ThreadPoolExecutor(max_workers=1)
-        try:
-            bot = pool.submit(
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            bot_build = pool.submit(
                 _deploy_bot_if_enabled,
                 plan,
                 bot_secrets=bot_secrets,
                 web_base_path=panels["master"]["web_base_path"],
                 panel_token=bot_panel_token,
+                start=False,
             )
             node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
             node_db_ids = {
@@ -729,11 +732,9 @@ def install(
             _sync_master_cascades(plan, node_xray)
             sync_sally_failover_profile(plan)
 
-            bot.result()
-            if bot_host_id == "master" and not lab:
-                guest.run("systemctl", "start", "sally-export-outbounds.service", check=False)
-        finally:
-            pool.shutdown(wait=False)
+            bot_target = bot_build.result()
+        if bot_target is not None:
+            call(bot_target, "start_bot", lab=lab)
 
         parallel(all_hosts, lambda h: call(h, "complete", lab=lab))
         STATE_DB.save_plan(plan, step="ready")

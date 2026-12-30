@@ -797,6 +797,7 @@ def deploy_bot(
     panel_token: str = "",
     bot_token: str = "",
     owner_id: int | None = None,
+    start: bool = True,
 ) -> dict:
     BOT_DIR.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
@@ -854,9 +855,25 @@ def deploy_bot(
                 save(SYSTEMD_DIR / unit, unit_src.read_bytes(), 0o644)
         run("systemctl", "daemon-reload")
         run("systemctl", "enable", "--now", "sally-export-outbounds.path", check=False)
-        run("systemctl", "start", "sally-export-outbounds.service", check=False)
+        if start:
+            run("systemctl", "start", "sally-export-outbounds.service", check=False)
+
+    if not start:
+        run(*compose_cmd, "build", cwd=BOT_DIR, timeout=600)
+        return {"mode": "built"}
 
     run(*compose_cmd, "up", "-d", "--build", cwd=BOT_DIR, timeout=600)
+    _wait_bot_ready(compose_cmd)
+    return {"mode": "running"}
+
+
+def start_bot(*, lab: bool) -> dict:
+    if lab:
+        return {"mode": "staged"}
+    if (SYSTEMD_DIR / "sally-export-outbounds.service").is_file():
+        run("systemctl", "start", "sally-export-outbounds.service", check=False)
+    compose_cmd = compose_command()
+    run(*compose_cmd, "up", "-d", cwd=BOT_DIR, timeout=180)
     _wait_bot_ready(compose_cmd)
     return {"mode": "running"}
 
@@ -1109,7 +1126,10 @@ def handle(op: str, host: dict, args: dict):
             panel_token=args.get("panel_token", ""),
             bot_token=args.get("bot_token", ""),
             owner_id=args.get("owner_id"),
+            start=bool(args.get("start", True)),
         )
+    if op == "start_bot":
+        return start_bot(lab=lab)
     if op == "complete":
         save(STATE / "complete", json.dumps(host, sort_keys=True))
         return True
