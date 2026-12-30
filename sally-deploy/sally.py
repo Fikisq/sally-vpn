@@ -15,7 +15,7 @@ import deploy
 
 
 def ask(label: str, default: str = "") -> str:
-    suffix = f" [{default}]" if default else ""
+    suffix = f" (default {default})" if default else ""
     val = input(f"  {label}{suffix}: ").strip()
     return val or default
 

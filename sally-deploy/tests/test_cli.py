@@ -98,6 +98,8 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
     plan, passwords, bot_secrets = sally.run_fresh_wizard(lab=False)
     assert any("(y/n, default y)" in p for p in prompts)
     assert any("(y/n, default n)" in p for p in prompts)
+    assert any("(default 443)" in p for p in prompts)
+    assert any("(default admin)" in p for p in prompts)
     assert not any("Порт SSH мастер" in p or "Название мастер" in p for p in prompts)
     assert plan["master"]["ssh_port"] == 2222
     assert plan["artifacts"]["master_binary_sha256"] == "a" * 64
