@@ -309,6 +309,7 @@ def test_attach_existing_node_validates_version_db_ufw_and_token(tmp_path, monke
         return ""
 
     monkeypatch.setattr(guest, "run", fake_run)
+    monkeypatch.setattr(guest.shutil, "which", lambda cmd: "/usr/sbin/ufw" if cmd == "ufw" else None)
     res = guest.attach_existing_node(node, master_ip="203.0.113.10")
     assert res["version"] == "3.13.5"
     assert "3.13.5" in res["warning"]
@@ -316,6 +317,241 @@ def test_attach_existing_node_validates_version_db_ufw_and_token(tmp_path, monke
     assert res["node_sync_token"] == "sync-tok-999"
     assert res["ufw_updated"] is True
     assert ("ufw", "allow", "from", "203.0.113.10", "to", "any", "port", "60256", "proto", "tcp") in calls
+
+    # 3. Repeated attach uses distinct tokenName so an active token is not invalidated mid-flight
+    res2 = guest.attach_existing_node(node, master_ip="203.0.113.10")
+    tok_calls = [c for c in calls if "-getApiToken" in c]
+    assert len(tok_calls) == 2
+    assert tok_calls[0][tok_calls[0].index("-tokenName") + 1] != tok_calls[1][tok_calls[1].index("-tokenName") + 1]
+    assert res2["node_sync_token"] == "sync-tok-999"
+
+
+def test_attach_existing_node_nested_path_and_early_validation(tmp_path, monkeypatch):
+    import sqlite3
+
+    panel_dir = tmp_path / "x-ui"
+    etc_dir = tmp_path / "etc-x-ui"
+    panel_dir.mkdir()
+    etc_dir.mkdir()
+    (panel_dir / "x-ui").write_text("elf")
+    conn = sqlite3.connect(etc_dir / "x-ui.db")
+    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(guest, "PANEL", panel_dir)
+    monkeypatch.setattr(guest, "ETC_XUI", etc_dir)
+    monkeypatch.setattr(guest.shutil, "which", lambda cmd: "/usr/sbin/ufw" if cmd == "ufw" else None)
+
+    node = model.make_node(
+        node_id="fi",
+        ip="198.51.100.20",
+        domain="fi.example.com",
+        name="198.51.100.20",
+        ports={"panel": 60256},
+        mode="existing",
+    )
+
+    # Nested /admin/ui/ path works in both guest and model.normalize_plan
+    def run_nested(*a, **k):
+        if "is-active" in a:
+            return "active"
+        if "-v" in a:
+            return "v3.13.0"
+        if "-show" in a:
+            return "webBasePath: /admin/ui/\n"
+        if a[:2] == ("ufw", "status"):
+            return "Status: inactive\n"
+        if "-getApiToken" in a:
+            return "apiToken: tok-nested\n"
+        return ""
+
+    monkeypatch.setattr(guest, "run", run_nested)
+    res = guest.attach_existing_node(node, master_ip="203.0.113.10")
+    assert res["web_base_path"] == "/admin/ui/"
+    assert model.normalize_web_base_path("/admin/ui/") == "/admin/ui/"
+
+    # Invalid webBasePath fails BEFORE touching UFW or minting tokens
+    mutated = []
+
+    def run_bad_path(*a, **k):
+        if a[0] == "ufw" or "-getApiToken" in a:
+            mutated.append(a)
+        if "is-active" in a:
+            return "active"
+        if "-v" in a:
+            return "v3.13.0"
+        if "-show" in a:
+            return "webBasePath: /bad..path/\n"
+        return ""
+
+    monkeypatch.setattr(guest, "run", run_bad_path)
+    with pytest.raises(RuntimeError, match="webBasePath"):
+        guest.attach_existing_node(node, master_ip="203.0.113.10")
+    assert mutated == []
+
+
+def test_attach_and_detach_existing_node_ufw_missing_and_ownership(tmp_path, monkeypatch):
+    import sqlite3
+
+    panel_dir = tmp_path / "x-ui"
+    etc_dir = tmp_path / "etc-x-ui"
+    panel_dir.mkdir()
+    etc_dir.mkdir()
+    (panel_dir / "x-ui").write_text("elf")
+    conn = sqlite3.connect(etc_dir / "x-ui.db")
+    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(guest, "PANEL", panel_dir)
+    monkeypatch.setattr(guest, "ETC_XUI", etc_dir)
+    node = model.make_node(
+        node_id="fi",
+        ip="198.51.100.20",
+        domain="fi.example.com",
+        name="198.51.100.20",
+        ports={"panel": 60256},
+        mode="existing",
+    )
+
+    # 1. Missing ufw binary never raises FileNotFoundError
+    monkeypatch.setattr(guest.shutil, "which", lambda cmd: None)
+    monkeypatch.setattr(
+        guest,
+        "run",
+        lambda *a, **k: (
+            "active" if "is-active" in a else
+            "v3.13.0" if "-v" in a else
+            "webBasePath: /\n" if "-show" in a else
+            "apiToken: tok1\n" if "-getApiToken" in a else
+            (_ for _ in ()).throw(FileNotFoundError("ufw"))
+        ),
+    )
+    res = guest.attach_existing_node(node, master_ip="203.0.113.10")
+    assert res["ufw_updated"] is False
+    assert guest.detach_existing_node({**node, "ufw_rule_added": True}, master_ip="203.0.113.10") == {"ufw_removed": False}
+
+    # 2. Pre-existing user UFW rule is NOT marked as added and NOT deleted on detach
+    ufw_cmds = []
+    monkeypatch.setattr(guest.shutil, "which", lambda cmd: "/usr/sbin/ufw" if cmd == "ufw" else None)
+
+    def run_preexisting(*a, **k):
+        if a[0] == "ufw":
+            ufw_cmds.append(a)
+        if "is-active" in a:
+            return "active"
+        if "-v" in a:
+            return "v3.13.0"
+        if "-show" in a:
+            return "webBasePath: /\n"
+        if a[:2] == ("ufw", "status"):
+            return "Status: active\n\nTo Action From\n-- ------ ----\n60256/tcp ALLOW 203.0.113.10\n"
+        if "-getApiToken" in a:
+            return "apiToken: tok2\n"
+        return ""
+
+    monkeypatch.setattr(guest, "run", run_preexisting)
+    res_pre = guest.attach_existing_node(node, master_ip="203.0.113.10")
+    assert res_pre["ufw_updated"] is False
+    assert not any(c[:2] == ("ufw", "allow") for c in ufw_cmds)
+    assert guest.detach_existing_node({**node, "ufw_rule_added": False}, master_ip="203.0.113.10") == {"ufw_removed": False}
+    assert not any("--force" in c for c in ufw_cmds)
+
+    # 3. Rule added by Sally IS removed on detach
+    monkeypatch.setattr(
+        guest,
+        "run",
+        lambda *a, **k: "Status: active\n" if a[:2] == ("ufw", "status") else "Rule deleted\n",
+    )
+    assert guest.detach_existing_node({**node, "ufw_rule_added": True}, master_ip="203.0.113.10") == {"ufw_removed": True}
+
+
+def test_remove_existing_node_disables_sync_before_deleting_master_inbounds(plan, monkeypatch):
+    ext = model.make_node(
+        node_id="ext1",
+        ip="192.168.128.20",
+        domain="ext1.sally.test",
+        name="192.168.128.20",
+        ssh_key="/root/.ssh/sally_lab",
+        ports={"panel": 60256},
+        mode="existing",
+        ufw_rule_added=True,
+    )
+    plan_with_ext = model.add_node_to_plan(plan, ext)
+    api_calls = []
+
+    def fake_api(ep, payload=None):
+        api_calls.append((ep, payload))
+        if ep == "nodes/list":
+            return [{"id": 77, "name": "ext1", "address": "ext1.sally.test"}]
+        if ep == "inbounds/list":
+            return [{"id": 501, "nodeId": 77}, {"id": 502, "nodeId": 77}]
+        if ep == "hosts/raw":
+            return []
+        return {}
+
+    @deploy.contextlib.contextmanager
+    def fake_conns(*a, **k):
+        yield
+
+    monkeypatch.setattr(deploy, "connections", fake_conns)
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    monkeypatch.setattr(guest, "api", fake_api)
+
+    deploy.remove_node(plan_with_ext, "ext1", wipe_host=False)
+    endpoints = [ep for ep, _ in api_calls]
+    assert ("nodes/setEnable/77", {"enable": False}) in api_calls
+    disable_idx = endpoints.index("nodes/setEnable/77")
+    del_ib_idx = endpoints.index("inbounds/del/501")
+    del_node_idx = endpoints.index("nodes/del/77")
+    assert disable_idx < del_ib_idx < del_node_idx
+
+
+def test_add_managed_node_does_not_open_ssh_to_existing_nodes(plan, monkeypatch):
+    ext = model.make_node(
+        node_id="ext1",
+        ip="192.168.128.20",
+        domain="ext1.sally.test",
+        name="192.168.128.20",
+        ssh_key="/root/.ssh/sally_lab",
+        ports={"panel": 60256},
+        mode="existing",
+    )
+    plan_with_ext = model.add_node_to_plan(plan, ext)
+    new_managed = model.make_node(
+        node_id="nl",
+        ip="192.168.128.25",
+        domain="nl.sally.test",
+        name="192.168.128.25",
+        ssh_key="/root/.ssh/sally_lab",
+        mode="managed",
+    )
+    connected_ids = []
+
+    @deploy.contextlib.contextmanager
+    def fake_conns(nodes, **k):
+        connected_ids.extend(n["id"] for n in nodes)
+        yield
+
+    monkeypatch.setattr(deploy, "connections", fake_conns)
+    monkeypatch.setattr(deploy, "ensure_artifacts", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "_push_stock_archive", lambda *a, **k: None)
+    monkeypatch.setattr(deploy, "_install_lab_ca_bundle", lambda *a, **k: None)
+    monkeypatch.setattr(deploy, "_register_node", lambda *a, **k: 88)
+    monkeypatch.setattr(deploy, "_wait_nodes_online", lambda *a, **k: None)
+    monkeypatch.setattr(deploy, "_ensure_node_inbounds_on_master", lambda *a, **k: None)
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda *a, **k: None)
+    monkeypatch.setattr(
+        deploy,
+        "call",
+        lambda h, op, **k: {"node_sync_token": "tok", "web_base_path": "/"} if op == "panel" else {},
+    )
+
+    deploy.add_node(plan_with_ext, new_managed, auto=True)
+    assert "nl" in connected_ids
+    assert "ext1" not in connected_ids
 
 
 def test_add_and_remove_existing_node_never_runs_packages_or_teardown(plan, monkeypatch):

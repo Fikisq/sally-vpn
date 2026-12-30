@@ -61,7 +61,6 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
         "22",                  # ssh_port
         "/root/.ssh/id_ed25519",  # ssh_key
         "de.example.com",      # domain
-        "🇩🇪 Германия",         # name
         "1",                   # transport: 1=tcp
         "n",                   # hy2 (y/n, default n)
         "n",                   # change node ports (y/n, default n)
@@ -74,7 +73,6 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
         "22",                  # ssh_port
         "/root/.ssh/id_ed25519",  # ssh_key
         "nl.example.com",      # domain
-        "🇳🇱 Нидерланды",       # name
         "2",                   # transport: 2=xhttp
         "y",                   # hy2 (y/n, default n)
         "n",                   # change node ports (y/n, default n)
@@ -102,8 +100,9 @@ def test_fresh_wizard_defaults_and_cascades_at_end(monkeypatch):
     assert any("(y/n, default n)" in p for p in prompts)
     assert any("(default 443)" in p for p in prompts)
     assert any("(default admin)" in p for p in prompts)
-    assert not any("Порт SSH мастер" in p or "Название мастер" in p for p in prompts)
+    assert not any("Порт SSH мастер" in p or "Название мастер" in p or "Название ноды" in p for p in prompts)
     assert plan["master"]["ssh_port"] == 2222
+    assert [n["name"] for n in plan["nodes"]] == ["198.51.100.11", "198.51.100.12"]
     assert plan["artifacts"]["master_binary_sha256"] == "a" * 64
     assert plan["master"]["subscriptions"] is True
     assert plan["master"]["ports"] == model.DEFAULT_MASTER_PORTS
@@ -138,7 +137,6 @@ def test_fresh_wizard_prompts_subscription_base_when_subs_disabled(monkeypatch):
         "de",
         "root", "22", "/root/.ssh/id_ed25519",
         "de.example.com",
-        "🇩🇪 Германия",
         "1", "n", "n",
         "",                    # end nodes (default n)
         "1",                   # bot on master
@@ -254,9 +252,7 @@ def test_fresh_wizard_supports_attaching_existing_3xui_node(monkeypatch):
         "22",                  # ssh_port
         "/root/.ssh/id_ed25519",  # ssh_key
         "fi.example.com",      # domain
-        "🇫🇮 Финляндия",        # name
         "60256",               # external panel port
-        "/secret/",            # base path
         "",                    # add another node? default n
         "0",                   # bot: skip
         "y",                   # confirm plan
@@ -266,6 +262,7 @@ def test_fresh_wizard_supports_attaching_existing_3xui_node(monkeypatch):
     assert len(plan["nodes"]) == 1
     n = plan["nodes"][0]
     assert n["mode"] == "existing"
+    assert n["name"] == "198.51.100.20"
     assert n["ports"]["panel"] == 60256
-    assert n["panel_base_path"] == "/secret/"
+    assert n["panel_base_path"] == ""
     assert "finland" not in passwords

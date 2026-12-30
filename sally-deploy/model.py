@@ -89,6 +89,7 @@ def make_node(
     mode: str = "managed",
     panel_base_path: str = "",
     panel_scheme: str = "https",
+    ufw_rule_added: bool = False,
 ) -> dict:
     return {
         "id": node_id,
@@ -109,11 +110,34 @@ def make_node(
         "mode": mode,
         "panel_base_path": panel_base_path,
         "panel_scheme": panel_scheme,
+        "ufw_rule_added": bool(ufw_rule_added),
     }
 
 
 def is_existing_node(node: dict) -> bool:
     return node.get("mode") == "existing"
+
+
+def split_nodes(nodes: list[dict]) -> tuple[list[dict], list[dict]]:
+    managed = [n for n in nodes if not is_existing_node(n)]
+    existing = [n for n in nodes if is_existing_node(n)]
+    return managed, existing
+
+
+_WEB_BASE_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9_-]+/)*$")
+
+
+def normalize_web_base_path(raw: str, *, allow_empty: bool = False) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        if allow_empty:
+            return ""
+        return "/"
+    trimmed = text.strip("/")
+    normalized = f"/{trimmed}/" if trimmed else "/"
+    if not _WEB_BASE_PATH_RE.fullmatch(normalized):
+        raise ValueError(f"Некорректный webBasePath: {raw!r}")
+    return normalized
 
 
 def reserve_name(node: dict) -> str:
@@ -318,10 +342,13 @@ def normalize_plan(plan: dict, *, lab: bool | None = None) -> dict:
             raise ValueError(f"Неизвестная схема панели ноды {nid}: {scheme!r}")
         node["panel_scheme"] = scheme
 
-        base_path = str(node.get("panel_base_path") or "").strip()
-        if base_path and not re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)?", base_path):
-            raise ValueError(f"Некорректный webBasePath ноды {nid}: {base_path!r}")
-        node["panel_base_path"] = base_path
+        try:
+            node["panel_base_path"] = normalize_web_base_path(
+                node.get("panel_base_path") or "", allow_empty=True
+            )
+        except ValueError as exc:
+            raise ValueError(f"Некорректный webBasePath ноды {nid}: {node.get('panel_base_path')!r}") from exc
+        node["ufw_rule_added"] = bool(node.get("ufw_rule_added", False))
 
         if not _LOGIN_RE.fullmatch(str(node.get("login") or "")):
             raise ValueError(f"Проверьте логин панели ноды {nid}")

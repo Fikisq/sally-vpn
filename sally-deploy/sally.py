@@ -62,7 +62,7 @@ def _prompt_node(
     ssh_port = ask_int("Порт SSH", 22)
     ssh_key = ask("Путь к SSH-ключу на мастере (пусто — вход по паролю)", "")
     domain = ask("Домен ноды")
-    name = ask("Название ноды (можно с флагом)", nid.upper())
+    name = ip
     login = default_login if common_login else ask("Логин панели ноды", default_login)
     pw = common_password or ask_password(f"Пароль панели ноды {nid}")
 
@@ -105,20 +105,17 @@ def _prompt_existing_node(*, index: int, ip: str) -> tuple[dict, str]:
     ssh_port = ask_int("Порт SSH", 22)
     ssh_key = ask("Путь к SSH-ключу на мастере (пусто — вход по паролю)", "")
     domain = ask("Домен ноды")
-    name = ask("Название ноды (можно с флагом)", nid.upper())
     panel_port = ask_int("Внешний HTTPS-порт панели ноды", model.DEFAULT_NODE_PORTS["panel"])
-    panel_base = ask("Базовый путь панели (Enter — определить автоматически из 3x-ui)", "")
     node = model.make_node(
         node_id=nid,
         ip=ip,
         domain=domain,
-        name=name,
+        name=ip,
         ssh_user=ssh_user,
         ssh_port=ssh_port,
         ssh_key=ssh_key,
         ports={"panel": panel_port},
         mode="existing",
-        panel_base_path=panel_base,
     )
     return node, ""
 
@@ -427,7 +424,10 @@ def run_manage_menu(plan: dict) -> None:
                 show_status(plan)
                 continue
             if choice == "8":
-                print("  Будут удалены панели, бот и службы Sally на всех серверах.")
+                if any(model.is_existing_node(n) for n in plan["nodes"]):
+                    print("  Будут удалены панели, бот и службы Sally на управляемых серверах (внешние панели 3x-ui не трогаются).")
+                else:
+                    print("  Будут удалены панели, бот и службы Sally на всех серверах.")
                 if ask("Для подтверждения введите DELETE") == "DELETE":
                     deploy.uninstall(plan)
                     shortcut(plan["lab"], remove=True)

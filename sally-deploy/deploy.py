@@ -683,8 +683,7 @@ def install(
     lab = bool(plan["lab"])
     master = plan["master"]
     nodes = plan["nodes"]
-    managed_nodes = [n for n in nodes if not model.is_existing_node(n)]
-    existing_nodes = [n for n in nodes if model.is_existing_node(n)]
+    managed_nodes, existing_nodes = model.split_nodes(nodes)
     managed_hosts = [master, *managed_nodes]
     bot_host_id = (plan.get("bot") or {}).get("host")
     trusted = model.cluster_trusted_ips(plan)
@@ -726,13 +725,14 @@ def install(
                 node_xray = parallel(managed_nodes, lambda n: call(n, "configure_node_xray", lab=lab))
                 attached = parallel(
                     existing_nodes,
-                    lambda n: call(n, "attach_existing_node", master_ip=master["ip"], lab=lab),
+                    lambda n: call(n, "attach_existing_node", master_ip=master["ip"]),
                 )
                 for n in existing_nodes:
                     info = attached[n["id"]]
                     if info.get("warning"):
                         print(f"  Внимание ({n['id']}): {info['warning']}", flush=True)
                     n["panel_base_path"] = info["web_base_path"]
+                    n["ufw_rule_added"] = bool(info.get("ufw_updated"))
 
                 node_db_ids = {
                     n["id"]: _register_node(n, panels[n["id"]]["node_sync_token"], lab=lab, path=panels[n["id"]].get("web_base_path", "/"))
@@ -777,19 +777,18 @@ def add_node(
     lab = bool(updated["lab"])
     master = updated["master"]
     added = next(n for n in updated["nodes"] if n["id"] == node["id"])
-    managed_peers = [
-        master,
-        *(n for n in updated["nodes"] if n["id"] != added["id"] and not model.is_existing_node(n)),
-    ]
+    other_managed, _ = model.split_nodes([n for n in updated["nodes"] if n["id"] != added["id"]])
+    managed_peers = [master, *other_managed]
+    ssh_nodes = [added, *other_managed]
     trusted = model.cluster_trusted_ips(updated)
 
     if model.is_existing_node(added):
-        ssh_nodes = [added, *(n for n in updated["nodes"] if n["id"] != added["id"] and not model.is_existing_node(n))]
         with connections(ssh_nodes, lab=lab):
-            info = call(added, "attach_existing_node", master_ip=master["ip"], lab=lab)
+            info = call(added, "attach_existing_node", master_ip=master["ip"])
             if info.get("warning"):
                 print(f"  Внимание ({added['id']}): {info['warning']}", flush=True)
             added["panel_base_path"] = info["web_base_path"]
+            added["ufw_rule_added"] = bool(info.get("ufw_updated"))
             parallel(managed_peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
             node_db_id = _register_node(added, info["node_sync_token"], lab=lab, path=info["web_base_path"])
             _wait_nodes_online({added["id"]: node_db_id})
@@ -798,7 +797,7 @@ def add_node(
             STATE_DB.save_plan(updated, step="ready")
         return updated
 
-    with connections(updated["nodes"], lab=lab):
+    with connections(ssh_nodes, lab=lab):
         ensure_artifacts(updated, include_master=False)
         call(added, "packages", lab=lab, has_bot=False)
         _push_stock_archive(added, lab=lab)
@@ -833,10 +832,11 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
     updated = model.remove_node_from_plan(plan, node_id)
     lab = bool(updated["lab"])
     master = updated["master"]
-    remaining = [master, *(n for n in updated["nodes"] if not model.is_existing_node(n))]
+    remaining_managed, _ = model.split_nodes(updated["nodes"])
+    remaining = [master, *remaining_managed]
     trusted = model.cluster_trusted_ips(updated)
 
-    ssh_targets = [*(n for n in updated["nodes"] if not model.is_existing_node(n)), *([target] if wipe_host else [])]
+    ssh_targets = [*remaining_managed, *([target] if wipe_host else [])]
     with connections(ssh_targets, lab=lab):
         # 1. Remove target node from Sally Failover profile before deleting its Hosts.
         sync_sally_failover_profile(updated)
@@ -871,6 +871,10 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
             guest.write_xray(tpl, test_url)
 
         if node_rec is not None:
+            if model.is_existing_node(target):
+                # Disable node sync first so 3x-ui nodePushPlan sets push=false and never calls Remote.DelInbound.
+                guest.api(f"nodes/setEnable/{node_rec['id']}", {"enable": False})
+                inbounds = guest.api("inbounds/list") or []
             for ib in inbounds:
                 if ib.get("nodeId") == node_rec["id"]:
                     guest.api(f"inbounds/del/{ib['id']}", {})
@@ -894,8 +898,7 @@ def uninstall(plan: dict) -> None:
     lab = bool(plan.get("lab"))
     master = plan["master"]
     nodes = plan["nodes"]
-    managed_nodes = [n for n in nodes if not model.is_existing_node(n)]
-    existing_nodes = [n for n in nodes if model.is_existing_node(n)]
+    managed_nodes, existing_nodes = model.split_nodes(nodes)
     with connections(nodes, lab=lab):
         parallel(managed_nodes, lambda n: call(n, "teardown", lab=lab))
         parallel(existing_nodes, lambda n: call(n, "detach_existing_node", master_ip=master["ip"], lab=lab))

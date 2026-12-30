@@ -1059,7 +1059,27 @@ def _check_xui_db_readonly(db_path: Path) -> None:
         raise RuntimeError(f"Проверка целостности {db_path} не пройдена: {row}")
 
 
-def attach_existing_node(node: dict, *, master_ip: str, lab: bool = False) -> dict:
+_WEB_BASE_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9_-]+/)*$")
+
+
+def _normalize_web_base_path(raw: str) -> str:
+    trimmed = str(raw or "").strip().strip("/")
+    normalized = f"/{trimmed}/" if trimmed else "/"
+    if not _WEB_BASE_PATH_RE.fullmatch(normalized):
+        raise RuntimeError(f"Некорректный webBasePath на ноде: {raw!r}")
+    return normalized
+
+
+def _ufw_has_master_rule(status_out: str, master_ip: str, port: int) -> bool:
+    port_tok = f"{port}/tcp"
+    for line in status_out.splitlines():
+        parts = line.split()
+        if port_tok in parts and "ALLOW" in parts and master_ip in parts:
+            return True
+    return False
+
+
+def attach_existing_node(node: dict, *, master_ip: str, token_name: str = "") -> dict:
     """Safely inspect an existing 3x-ui node and prepare node-sync access without modifying Xray or sites."""
     if os.name == "posix" and os.geteuid() != 0:
         raise RuntimeError("Требуются права root")
@@ -1085,36 +1105,38 @@ def attach_existing_node(node: dict, *, master_ip: str, lab: bool = False) -> di
 
     _check_xui_db_readonly(ETC_XUI / "x-ui.db")
 
-    base_path = str(node.get("panel_base_path") or "").strip()
-    if not base_path:
+    raw_base = str(node.get("panel_base_path") or "").strip()
+    if not raw_base:
         show_out = run("./x-ui", "setting", "-show", "true", cwd=PANEL)
         m_base = re.search(r"webBasePath:\s*(\S+)", show_out)
         raw_base = m_base[1].strip() if m_base else "/"
-        base_path = "/" + raw_base.strip("/") + "/" if raw_base.strip("/") else "/"
+    base_path = _normalize_web_base_path(raw_base)
 
     ufw_updated = False
-    ufw_state = run("ufw", "status", check=False)
-    if "Status: active" in ufw_state:
-        run(
-            "ufw",
-            "allow",
-            "from",
-            master_ip,
-            "to",
-            "any",
-            "port",
-            str(node["ports"]["panel"]),
-            "proto",
-            "tcp",
-        )
-        ufw_updated = True
+    if shutil.which("ufw"):
+        ufw_state = run("ufw", "status", check=False)
+        if "Status: active" in ufw_state and not _ufw_has_master_rule(ufw_state, master_ip, node["ports"]["panel"]):
+            ufw_out = run(
+                "ufw",
+                "allow",
+                "from",
+                master_ip,
+                "to",
+                "any",
+                "port",
+                str(node["ports"]["panel"]),
+                "proto",
+                "tcp",
+            )
+            ufw_updated = "Skipping adding existing rule" not in ufw_out
 
+    tok_name = token_name.strip() or f"sally-node-sync-{secrets.token_hex(4)}"
     tok_out = run(
         "./x-ui",
         "setting",
         "-getApiToken",
         "-tokenName",
-        "sally-node-sync",
+        tok_name,
         "-tokenScope",
         "node-sync",
         cwd=PANEL,
@@ -1133,27 +1155,28 @@ def attach_existing_node(node: dict, *, master_ip: str, lab: bool = False) -> di
 
 
 def detach_existing_node(node: dict, *, master_ip: str) -> dict:
-    """Remove only the UFW rule added for the master on an attached existing node."""
+    """Remove only the UFW rule that Sally itself added for the master on an attached existing node."""
+    if not node.get("ufw_rule_added") or not shutil.which("ufw"):
+        return {"ufw_removed": False}
     ufw_state = run("ufw", "status", check=False)
-    removed = False
-    if "Status: active" in ufw_state:
-        run(
-            "ufw",
-            "--force",
-            "delete",
-            "allow",
-            "from",
-            master_ip,
-            "to",
-            "any",
-            "port",
-            str(node["ports"]["panel"]),
-            "proto",
-            "tcp",
-            check=False,
-        )
-        removed = True
-    return {"ufw_removed": removed}
+    if "Status: active" not in ufw_state:
+        return {"ufw_removed": False}
+    out = run(
+        "ufw",
+        "--force",
+        "delete",
+        "allow",
+        "from",
+        master_ip,
+        "to",
+        "any",
+        "port",
+        str(node["ports"]["panel"]),
+        "proto",
+        "tcp",
+        check=False,
+    )
+    return {"ufw_removed": "Rule deleted" in out}
 
 
 def handle(op: str, host: dict, args: dict):
@@ -1209,7 +1232,7 @@ def handle(op: str, host: dict, args: dict):
             r.get("outboundTag") == "dns_out" and str(r.get("port")) == "53" for r in runtime["routing"]["rules"]
         )
     if op == "attach_existing_node":
-        return attach_existing_node(host, master_ip=args["master_ip"], lab=lab)
+        return attach_existing_node(host, master_ip=args["master_ip"], token_name=args.get("token_name", ""))
     if op == "detach_existing_node":
         return detach_existing_node(host, master_ip=args["master_ip"])
     if op == "inspect":
