@@ -932,6 +932,12 @@ def _restore_assignments(node, db_id, *, lab):
             guest.attach_client(row["email"], mirror["id"])
 
 
+def _detach_existing(host, master_ip, lab, remove_rule=True):
+    result = call(host, "detach_existing_node", master_ip=master_ip, remove_rule=remove_rule, lab=lab)
+    if result and result.get("warning"):
+        raise RuntimeError(f"{host['id']}: {result['warning']}. Повторите удаление после устранения ошибки.")
+
+
 def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False, force_local: bool = False) -> dict:
     checkpoint = STATE_DB.pending_removal()
     suffix = f"{node_id}:{int(wipe_host)}"
@@ -970,9 +976,7 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False, force_loca
                 STATE_DB.save_plan(plan, step="cleanup:" + suffix)
         if remote_cleanup:
             if model.is_existing_node(target):
-                res = call(target, "detach_existing_node", master_ip=master["ip"], remove_rule=wipe_host, lab=lab)
-                if isinstance(res, dict) and res.get("warning"):
-                    print(f"  Внимание ({target['id']}): {res['warning']}", flush=True)
+                _detach_existing(target, master["ip"], lab, wipe_host)
             elif wipe_host:
                 call(target, "teardown", lab=lab)
         STATE_DB.save_plan(updated)
@@ -1027,7 +1031,7 @@ def uninstall(plan: dict, *, force_local: bool = False) -> None:
             try:
                 with connections([host], lab=lab):
                     if model.is_existing_node(host):
-                        call(host, "detach_existing_node", master_ip=master["ip"], lab=lab)
+                        _detach_existing(host, master["ip"], lab)
                     else:
                         call(host, "teardown", lab=lab)
             except (RuntimeError, OSError) as exc:
@@ -1042,7 +1046,7 @@ def uninstall(plan: dict, *, force_local: bool = False) -> None:
         STATE_DB.save_plan(plan, step="uninstall")
         for host in external + managed:
             if model.is_existing_node(host):
-                call(host, "detach_existing_node", master_ip=master["ip"], lab=lab)
+                _detach_existing(host, master["ip"], lab)
             else:
                 call(host, "teardown", lab=lab)
             plan = model.remove_node_from_plan(plan, host["id"])

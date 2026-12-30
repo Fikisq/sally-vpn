@@ -1163,7 +1163,7 @@ def confirm_existing_node(master_ip, slot):
     elif slots.get("active") != slot or "pending" in slots:
         raise RuntimeError("Изменился ожидающий токен ноды")
     warning = _revoke_slots(retired)
-    save(path, json.dumps({"active": slot}))
+    save(path, json.dumps({"active": slot, "retired": retired} if warning else {"active": slot}))
     return {"warning": warning} if warning else {}
 
 
@@ -1251,8 +1251,12 @@ def attach_existing_node(node: dict, *, master_ip: str) -> dict:
 def detach_existing_node(node: dict, *, master_ip: str, remove_rule: bool = True) -> dict:
     path, slots = _sync_slots(master_ip)
     names = [slots[k] for k in ("active", "pending") if k in slots]
-    warning = _revoke_slots(names + slots.get("retired", []))
-    path.unlink(missing_ok=True)
+    names.extend(slots.get("retired", []))
+    if names:
+        save(path, json.dumps({"retired": names}))
+    warning = _revoke_slots(names)
+    if not warning:
+        path.unlink(missing_ok=True)
     port = node["ports"]["panel"]
     if remove_rule and _master_rule(master_ip, port) == "owned":
         run("ufw", "--force", "delete", "allow", "from", master_ip, "to", "any",

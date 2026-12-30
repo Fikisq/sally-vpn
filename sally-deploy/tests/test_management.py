@@ -1169,7 +1169,8 @@ def test_preflight_stops_before_writes(plan, monkeypatch, full):
 
 
 @pytest.mark.parametrize("full", [False, True])
-def test_disconnect_after_preflight_resumes_from_sqlite(plan, monkeypatch, full):
+@pytest.mark.parametrize("warning", [False, True])
+def test_disconnect_after_preflight_resumes_from_sqlite(plan, monkeypatch, full, warning):
     ext = model.make_node(node_id="ext", ip="192.168.128.20", domain="ext.sally.test", name="Ext",
                           mode="existing", ssh_key="/key")
     plan = model.add_node_to_plan(plan, ext)
@@ -1179,6 +1180,8 @@ def test_disconnect_after_preflight_resumes_from_sqlite(plan, monkeypatch, full)
     def call(host, op, **kwargs):
         calls.append((host["id"], op))
         if op == "detach_existing_node" and calls.count(("ext", op)) == 1:
+            if warning:
+                return {"warning": "connection lost"}
             raise RuntimeError("connection lost")
         return {}
 
@@ -1468,7 +1471,7 @@ def test_sync_slots_stored_in_state_dir_migrates_legacy_and_warns_without_sqlite
     )
     res = guest.detach_existing_node(node, master_ip="203.0.113.10", remove_rule=False)
     assert tok_name in res.get("warning", "")
-    assert not path.exists()
+    assert guest._sync_slots("203.0.113.10")[1] == {"retired": [tok_name]}
 
     # confirm_existing_node also propagates warning when SQLite DB is absent
     old_tok = "sally-node-sync-" + "b" * 32
@@ -1506,3 +1509,31 @@ def test_remove_node_force_local_disables_sync_even_when_wipe_host_true(plan, mo
     endpoints = [ep for ep, _ in api_calls]
     assert ("nodes/setEnable/55", {"enable": False}) in api_calls
     assert endpoints.index("nodes/setEnable/55") < endpoints.index("inbounds/del/901")
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_retry_retired_tokens(tmp_path, monkeypatch, detach):
+    (tmp_path / "state").mkdir()
+    monkeypatch.setattr(guest, "STATE", tmp_path / "state")
+    monkeypatch.setattr(guest, "ETC_XUI", tmp_path)
+    ip = "192.0.2.1"
+    path, _ = guest._sync_slots(ip)
+    old, new = ["sally-node-sync-" + c * 32 for c in "ab"]
+    path.write_text(json.dumps({"active": old, "pending": new, "db_id": 1}))
+
+    def retry():
+        if detach:
+            return guest.detach_existing_node({"ports": {"panel": 443}}, master_ip=ip, remove_rule=False)
+        return guest.confirm_existing_node(ip, new)
+
+    assert retry()["warning"]
+    slots = guest._sync_slots(ip)[1]
+    assert slots["retired"] == ([old, new] if detach else [old])
+    assert "db_id" not in slots
+    with closing(sqlite3.connect(tmp_path / "x-ui.db")) as db:
+        db.execute("CREATE TABLE api_tokens (name, scope)")
+        db.executemany("INSERT INTO api_tokens VALUES (?, 'node-sync')", [(old,), (new,)])
+        db.commit()
+        assert retry() == {}
+        assert db.execute("SELECT name FROM api_tokens").fetchall() == ([] if detach else [(new,)])
+    assert guest._sync_slots(ip)[1] == ({} if detach else {"active": new})
