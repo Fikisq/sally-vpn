@@ -221,7 +221,7 @@ def test_sync_normalized_cascade(flat, plan, monkeypatch):
     monkeypatch.setattr(
         guest, "api", lambda ep, *a: [ib] if ep == "inbounds/list" else {"status": "online"}
     )
-    assert deploy.sync_transport(node, 1, ib) is None
+    assert deploy.sync_transport(1, ib) is None
     deploy._set_cascade_transport(node, outbound, ib)
     assert user["id"] == "keep" and user["flow"] == ""
     assert outbound["streamSettings"]["xhttpSettings"]["path"] == "/path"

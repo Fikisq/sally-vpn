@@ -66,8 +66,6 @@ def test_normalize_prod_plan_defaults():
     assert plan["nodes"][0]["ports"] == model.DEFAULT_NODE_PORTS
     assert plan["nodes"][0]["cascade_port"] == 14443
     assert plan["nodes"][1]["cascade_port"] == 14444
-    assert model.cascade_local_port(plan, "de") == 14443
-    assert model.cascade_local_port(plan, "nl") == 14444
 
 
 def test_reject_same_host_port_collision():

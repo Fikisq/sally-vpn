@@ -1172,7 +1172,7 @@ def _cascade(tpl, node):
     return matches[0]
 
 
-def sync_transport(node, db_id, ib) -> None:
+def sync_transport(db_id, ib) -> None:
     probe_node(db_id)
     stream = ib["streamSettings"]
     network = stream["network"]
@@ -1269,7 +1269,7 @@ def switch_node_transport(plan, node, transport):
             if (result["streamSettings"]["network"] != transport
                     or result["streamSettings"]["realitySettings"] != old["streamSettings"]["realitySettings"]):
                 raise RuntimeError("Нода не приняла новый транспорт")
-            sync_transport(node, db_id, result)
+            sync_transport(db_id, result)
             if saved_outbound is not None:
                 tpl, url = guest.read_xray()
                 outbound = _cascade(tpl, node)
@@ -1284,7 +1284,7 @@ def switch_node_transport(plan, node, transport):
         except Exception as exc:
             try:
                 call(node, "update_vless", lab=lab, inbound=old)
-                sync_transport(node, db_id, old)
+                sync_transport(db_id, old)
                 if attempted is not None:
                     _restore_cascade(node, saved_outbound, attempted)
             except Exception as rollback:  # noqa: BLE001 - preserve both failures

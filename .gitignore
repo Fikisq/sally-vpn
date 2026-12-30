@@ -13,7 +13,6 @@ __pycache__/
 *.key
 *.json
 !deploy/dlpage/manifest-public.json
-!sally-deploy/assets/countries.json
 !sally-deploy/assets/profile.json
 !sally-deploy/lab/plan.json
 data/

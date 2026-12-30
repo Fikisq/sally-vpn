@@ -414,13 +414,6 @@ def normalize_plan(plan: dict, *, lab: bool | None = None) -> dict:
     return out
 
 
-def cascade_local_port(plan: dict, node_id: str) -> int:
-    node = next((n for n in plan["nodes"] if n["id"] == node_id), None)
-    if node is None or not node.get("cascade_port"):
-        raise ValueError(f"У ноды {node_id!r} нет каскада")
-    return int(node["cascade_port"])
-
-
 def add_node_to_plan(plan: dict, node: dict, *, lab: bool | None = None) -> dict:
     updated = copy.deepcopy(plan)
     updated["nodes"].append(copy.deepcopy(node))
