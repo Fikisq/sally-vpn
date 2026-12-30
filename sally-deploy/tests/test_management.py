@@ -315,3 +315,25 @@ def test_install_creates_bot_token_before_nodes_and_refreshes_master_outbounds(t
     )
     assert events.index("bot_token") < events.index("node_xray")
     assert events.index("cascades") < events.index(("run", ("systemctl", "start", "sally-export-outbounds.service")))
+
+
+def test_set_panel_path_preserves_custom_sites_and_haproxy(plan, tmp_path, monkeypatch):
+    monkeypatch.setattr(guest, "STATE", tmp_path)
+    saved_paths = []
+    replaced = []
+    orig_save = guest.save
+
+    def spy_save(path, content, mode=0o600):
+        saved_paths.append(str(path))
+        return orig_save(path, content, mode)
+
+    monkeypatch.setattr(guest, "save", spy_save)
+    monkeypatch.setattr(guest, "run", lambda *a, **k: "Base URI path set successfully")
+    monkeypatch.setattr(guest, "wait_panel", lambda: None)
+    monkeypatch.setattr(guest, "schedule_geo", lambda: None)
+    monkeypatch.setattr(guest, "replace_config", lambda svc, *a, **k: replaced.append(svc))
+    monkeypatch.setattr(guest, "wait_https", lambda url, lab=False: None)
+
+    guest.set_panel_path(plan["master"], "/freshpath/", plan=plan, lab=True)
+    assert replaced == ["caddy"]
+    assert not any("index.html" in p for p in saved_paths)

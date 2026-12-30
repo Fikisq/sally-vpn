@@ -465,6 +465,32 @@ def _check_panel_page(response) -> None:
     raise RuntimeError("Вместо страницы входа 3x-ui получен неожиданный ответ")
 
 
+def update_caddy_routes(host: dict, *, plan: dict | None = None, lab: bool = False) -> None:
+    """Update only Caddyfile routes and verify HTTPS panel reachability without touching sites or HAProxy."""
+    is_master = host["id"] == "master"
+    web_base = _web_base_path()
+    if is_master:
+        if plan is None:
+            raise ValueError("Для настройки web на мастере требуется план")
+        master = plan["master"]
+        caddy_cfg = templates.render_master_caddyfile(
+            plan,
+            sub_path=master["sub_path"],
+            sub_json_path=master["sub_json_path"],
+            web_base_path=web_base,
+        )
+    else:
+        caddy_cfg = templates.render_node_caddyfile(host, lab=lab, web_base_path=web_base)
+    replace_config(
+        "caddy",
+        "/etc/caddy/Caddyfile",
+        caddy_cfg,
+        ["caddy", "adapt", "--adapter", "caddyfile", "--config"],
+    )
+    panel_url = f"https://{host['domain']}:{host['ports']['panel']}{web_base}"
+    wait_https(panel_url, lab=lab)
+
+
 def web(host: dict, *, plan: dict | None = None, lab: bool = False) -> dict:
     check_host(host, lab=lab)
     Path("/var/www").mkdir(exist_ok=True)
@@ -472,8 +498,6 @@ def web(host: dict, *, plan: dict | None = None, lab: bool = False) -> dict:
         Path("/var/www").chmod(0o755)
 
     is_master = host["id"] == "master"
-    web_base = _web_base_path()
-
     if is_master:
         if plan is None:
             raise ValueError("Для настройки web на мастере требуется план")
@@ -484,34 +508,13 @@ def web(host: dict, *, plan: dict | None = None, lab: bool = False) -> dict:
                 domains.append((n["cascade_domain"], n.get("cascade_site", "minimal")))
         for dom, theme in domains:
             save(Path("/var/www/sally") / dom / "index.html", templates.render_decoy_html(dom, theme), 0o644)
-        caddy_cfg = templates.render_master_caddyfile(
-            plan,
-            sub_path=master["sub_path"],
-            sub_json_path=master["sub_json_path"],
-            web_base_path=web_base,
-        )
-        replace_config(
-            "caddy",
-            "/etc/caddy/Caddyfile",
-            caddy_cfg,
-            ["caddy", "adapt", "--adapter", "caddyfile", "--config"],
-        )
         haproxy_cfg = templates.render_master_haproxy(plan)
         replace_config("haproxy", "/etc/haproxy/haproxy.cfg", haproxy_cfg, ["haproxy", "-c", "-f"])
     else:
         dom = host["domain"]
         save(Path("/var/www/sally") / dom / "index.html", templates.render_decoy_html(dom, host["site"]), 0o644)
-        caddy_cfg = templates.render_node_caddyfile(host, lab=lab, web_base_path=web_base)
-        replace_config(
-            "caddy",
-            "/etc/caddy/Caddyfile",
-            caddy_cfg,
-            ["caddy", "adapt", "--adapter", "caddyfile", "--config"],
-        )
 
-    # Verify panel HTTPS is answering (also triggers Caddy on-demand/initial cert readiness).
-    panel_url = f"https://{host['domain']}:{host['ports']['panel']}{web_base}"
-    wait_https(panel_url, lab=lab)
+    update_caddy_routes(host, plan=plan, lab=lab)
 
     if not is_master and host.get("hy2"):
         _install_hy2_cert_sync(host["domain"], lab=lab)
@@ -981,7 +984,7 @@ def set_panel_path(host, path, *, plan, lab):
     run("systemctl", "restart", "x-ui")
     wait_panel()
     schedule_geo()
-    web(host, plan=plan, lab=lab)
+    update_caddy_routes(host, plan=plan, lab=lab)
 
 
 def node_vless(host):
