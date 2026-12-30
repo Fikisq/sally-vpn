@@ -480,6 +480,27 @@ def _ensure_node_inbounds_on_master(node: dict, node_db_id: int) -> dict:
     return {"vless_id": vless_ib["id"], "hy2_id": hy2_ib["id"] if hy2_ib else None}
 
 
+def _cascade_identity(node, mirror_id, *, lab):
+    email = f"sally-cascade-{node['id']}"
+    record = guest.find_service_client(email)
+    expected = guest.service_uuid(record, email) if record else None
+    local = call(node, "add_cascade_client", client_uuid=str(uuid.uuid4()), email=email, expected=expected, lab=lab)
+    # First installation: allow the panel to import the client from the node.
+    for _ in range(30):
+        record = guest.find_service_client(email)
+        if record:
+            break
+        time.sleep(1)
+    if not record:
+        raise RuntimeError(f"Мастер не импортировал служебного клиента {email}")
+    identity = guest.service_uuid(record, email)
+    if identity != local["uuid"]:
+        raise RuntimeError(f"UUID {email} не совпадает на мастере и ноде")
+    if mirror_id not in record["inboundIds"]:
+        guest.attach_client(email, mirror_id)
+    return identity
+
+
 def _sync_master_cascades(
     plan: dict,
     node_xray_map: dict[str, dict],
@@ -499,15 +520,7 @@ def _sync_master_cascades(
         nx = node_xray_map.get(node["id"])
         if not nx:
             continue
-        client_email = f"sally-cascade-{node['id']}"
-        client_res = call(
-            node,
-            "add_cascade_client",
-            client_uuid=str(uuid.uuid4()),
-            email=client_email,
-            lab=lab,
-        )
-        client_uuid = client_res["uuid"]
+        client_uuid = _cascade_identity(node, nx["mirror_id"], lab=lab)
 
         remark = model.reserve_name(node)
         ib = next(
@@ -768,7 +781,8 @@ def install(
                     node_db_ids[n["id"]] = _register_existing(n, master["ip"], lab, info)
                 _wait_nodes_online(node_db_ids)
                 for n in managed_nodes:
-                    _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
+                    mirrors = _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
+                    node_xray[n["id"]]["mirror_id"] = mirrors["vless_id"]
                     _restore_assignments(n, node_db_ids[n["id"]], lab=lab)
                 for n in existing_nodes:
                     _confirm_existing(n, master["ip"], lab, node_db_ids[n["id"]], attached[n["id"]])
@@ -833,10 +847,11 @@ def add_node(
         node_xray = call(added, "configure_node_xray", lab=lab)
         node_db_id = _register_node(added, panel_res["node_sync_token"], lab=lab, path=panel_res.get("web_base_path", "/"))
         _wait_nodes_online({added["id"]: node_db_id})
-        _ensure_node_inbounds_on_master(added, node_db_id)
+        mirrors = _ensure_node_inbounds_on_master(added, node_db_id)
         _restore_assignments(added, node_db_id, lab=lab)
 
         if added.get("cascade_domain"):
+            node_xray["mirror_id"] = mirrors["vless_id"]
             call(master, "web", plan=updated, lab=lab)
             _sync_master_cascades(updated, {added["id"]: node_xray}, replace_all=False)
 

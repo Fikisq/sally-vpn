@@ -62,6 +62,8 @@ def _plan(lab=False, with_bot=True, single_node=False):
 
 @pytest.mark.parametrize("fail_bot", [False, True])
 def test_install_executes_in_strict_order(tmp_path, monkeypatch, fail_bot):
+    records = {}
+    monkeypatch.setattr(guest, "find_service_client", records.get)
     events = []
     phases = {op: threading.Barrier(3, timeout=3) for op in ("packages", "system", "panel", "web")}
     overlap = threading.Barrier(3, timeout=3)
@@ -89,6 +91,10 @@ def test_install_executes_in_strict_order(tmp_path, monkeypatch, fail_bot):
                 "xhttp_path": "",
             }
         if op == "add_cascade_client":
+            records[args["email"]] = {
+                "client": {"email": args["email"], "uuid": args["client_uuid"], "enable": True},
+                "inboundIds": [{"de": 1, "fi": 2, "nl": 77}[host["id"]]],
+            }
             return {"uuid": args["client_uuid"], "email": args["email"]}
         return {}
 
@@ -235,6 +241,8 @@ def test_failover_shrinks_then_removes_with_revision(monkeypatch):
 
 
 def test_add_node_updates_peer_ufw_and_cascade(tmp_path, monkeypatch):
+    records = {}
+    monkeypatch.setattr(guest, "find_service_client", records.get)
     events = []
 
     def fake_call(host, op, **args):
@@ -246,6 +254,10 @@ def test_add_node_updates_peer_ufw_and_cascade(tmp_path, monkeypatch):
         if op == "configure_node_xray":
             return {"vless_inbound_id": 15, "hy2_inbound_id": None, "public_key": "pub-nl", "short_id": "1234", "xhttp_path": "/api/v2/abc"}
         if op == "add_cascade_client":
+            records[args["email"]] = {
+                "client": {"email": args["email"], "uuid": args["client_uuid"], "enable": True},
+                "inboundIds": [{"de": 1, "fi": 2, "nl": 77}[host["id"]]],
+            }
             return {"uuid": args["client_uuid"], "email": args["email"]}
         return {}
 

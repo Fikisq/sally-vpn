@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import closing
 from pathlib import Path
 
@@ -691,41 +692,51 @@ def attach_client(email, inbound_id):
         raise RuntimeError(f"3x-ui не подтвердила привязку к инбаунду {inbound_id}")
 
 
-def add_cascade_client(node: dict, *, client_uuid: str, email: str) -> dict:
-    existing = api("inbounds/list") or []
-    vless_ib = next(
-        (ib for ib in existing if ib.get("protocol") == "vless" and ib.get("port") == node["ports"]["vless"]),
-        None,
-    )
-    if vless_ib is None:
-        raise RuntimeError("Не найден VLESS-инбаунд на ноде для каскада")
-
+def find_service_client(email):
     try:
-        rec = api(f"clients/get?email={email}")
-    except (RuntimeError, OSError):
-        rec = None
-    if isinstance(rec, dict) and isinstance(rec.get("client"), dict):
-        c = rec["client"]
-        return {"uuid": c.get("uuid") or c.get("id") or client_uuid, "email": email}
+        return get_client(email)
+    except RuntimeError as exc:
+        # A failed request must never be treated as permission to create a client.
+        if "record not found" not in str(exc).lower():
+            raise
+        return None
 
-    api(
-        "clients/add",
-        {
-            "client": {
-                "email": email,
-                "uuid": client_uuid,
-                "flow": "xtls-rprx-vision" if node["transport"] == "tcp" else "",
-                "totalGB": 0,
-                "limitIp": 0,
-                "enable": True,
-                "expiryTime": 0,
-            },
-            "inboundIds": [vless_ib["id"]],
-        },
-    )
-    rec = api(f"clients/get?email={email}")
-    c = (rec or {}).get("client") or {}
-    return {"uuid": c.get("uuid") or c.get("id") or client_uuid, "email": email}
+
+def service_uuid(record, email):
+    client = record["client"]
+    if client["email"] != email or not client["enable"]:
+        raise RuntimeError(f"Проверьте служебного клиента {email}: имя или статус")
+    try:
+        return str(uuid.UUID(client.get("uuid") or ""))
+    except ValueError as exc:
+        raise RuntimeError(f"Некорректный UUID служебного клиента {email}") from exc
+
+
+def add_cascade_client(node: dict, *, client_uuid: str, email: str, expected=None) -> dict:
+    if email != f"sally-cascade-{node['id']}":
+        raise RuntimeError("Неверное имя служебного клиента")
+    matches = [
+        ib for ib in api("inbounds/list") or []
+        if ib.get("protocol") == "vless" and ib.get("port") == node["ports"]["vless"]
+        and not ib.get("nodeId") and ib.get("enable", True)
+    ]
+    if len(matches) != 1:
+        raise RuntimeError("Для каскада нужен один активный VLESS-инбаунд на заданном порту")
+    inbound_id = matches[0]["id"]
+    record = find_service_client(email)
+    if record is None:
+        api("clients/add", {
+            "client": {"email": email, "uuid": expected or client_uuid, "enable": True,
+                       "flow": "xtls-rprx-vision" if node["transport"] == "tcp" else ""},
+            "inboundIds": [inbound_id],
+        })
+        record = get_client(email)
+    identity = service_uuid(record, email)
+    if expected and identity != expected:
+        raise RuntimeError(f"UUID {email} отличается от записи на мастере")
+    if inbound_id not in record["inboundIds"]:
+        attach_client(email, inbound_id)
+    return {"uuid": identity, "email": email}
 
 
 def configure_master_subscriptions(plan: dict, *, profile: dict) -> dict:
@@ -1326,7 +1337,7 @@ def handle(op: str, host: dict, args: dict):
     if op == "configure_node_xray":
         return configure_node_xray(host, lab=lab)
     if op == "add_cascade_client":
-        return add_cascade_client(host, client_uuid=args["client_uuid"], email=args["email"])
+        return add_cascade_client(host, client_uuid=args["client_uuid"], email=args["email"], expected=args.get("expected"))
     if op == "configure_master_subscriptions":
         return configure_master_subscriptions(args["plan"], profile=args["profile"])
     if op == "deploy_bot":

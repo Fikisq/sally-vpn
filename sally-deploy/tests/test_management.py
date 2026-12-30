@@ -726,7 +726,7 @@ def test_install_creates_bot_token_before_nodes_and_refreshes_master_outbounds(t
     monkeypatch.setattr(deploy, "_push_stock_archive", lambda n, lab=False: None)
     monkeypatch.setattr(deploy, "_register_node", lambda *a, **k: 1)
     monkeypatch.setattr(deploy, "_wait_nodes_online", lambda ids: None)
-    monkeypatch.setattr(deploy, "_ensure_node_inbounds_on_master", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "_ensure_node_inbounds_on_master", lambda *a, **k: {"vless_id": 1})
     monkeypatch.setattr(deploy, "_sync_master_cascades", lambda *a, **k: events.append("cascades"))
     monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
     monkeypatch.setattr(deploy, "package_bot_bundle", lambda root: b"tgz")
@@ -1037,7 +1037,7 @@ def test_install_does_not_start_bot_when_cascades_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "_push_stock_archive", lambda n, lab=False: None)
     monkeypatch.setattr(deploy, "_register_node", lambda *a, **k: 1)
     monkeypatch.setattr(deploy, "_wait_nodes_online", lambda ids: None)
-    monkeypatch.setattr(deploy, "_ensure_node_inbounds_on_master", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "_ensure_node_inbounds_on_master", lambda *a, **k: {"vless_id": 1})
     building = threading.Event()
     notified = threading.Event()
     seen = []
@@ -1288,3 +1288,56 @@ def test_restore_only_confirmed_assignments(plan, monkeypatch, case):
     assert attached == ([{"inboundIds": [88]}] if case == "ok" else [])
     db.save_plan(plan)
     assert db.assignments(plan["nodes"][0]) == []
+
+
+@pytest.mark.parametrize("case", ["detached", "attached", "disabled", "invalid", "timeout", "lost", "missing"])
+def test_cascade_requires_confirmed_vless_binding(plan, monkeypatch, case):
+    node = plan["nodes"][0]
+    email = "sally-cascade-" + node["id"]
+    key = "12345678-1234-4234-8234-123456789abc"
+    record = {"client": {"id": 13, "email": email, "uuid": "" if case == "invalid" else key,
+                         "enable": case != "disabled"},
+              "inboundIds": [50] if case == "attached" else []}
+    writes = []
+
+    def api(ep, payload=None):
+        if ep == "inbounds/list":
+            return [{"id": 50, "protocol": "vless", "port": node["ports"]["vless"]}]
+        if ep.startswith("clients/get"):
+            if case == "timeout":
+                raise TimeoutError("timeout")
+            if case == "missing" and not writes:
+                raise RuntimeError("Obtain (record not found)")
+            return record
+        writes.append(ep)
+        if case != "lost":
+            record["inboundIds"] = payload["inboundIds"]
+        return {}
+
+    monkeypatch.setattr(guest, "api", api)
+    if case in ("disabled", "invalid", "timeout", "lost"):
+        with pytest.raises((RuntimeError, TimeoutError)):
+            guest.add_cascade_client(node, client_uuid=key, email=email)
+        if case != "lost":
+            assert not writes
+        return
+    for _ in range(2):
+        result = guest.add_cascade_client(node, client_uuid=key, email=email)
+        assert result["uuid"] == key and record["inboundIds"] == [50]
+    assert writes == {"missing": ["clients/add"], "attached": [], "detached": [f"clients/{email}/attach"]}[case]
+
+
+def test_master_cascade_conflict_and_repair(plan, monkeypatch):
+    node = plan["nodes"][0]
+    email = "sally-cascade-" + node["id"]
+    key = "12345678-1234-4234-8234-123456789abc"
+    record = {"client": {"id": 33, "email": email, "enable": True, "uuid": key}, "inboundIds": []}
+    monkeypatch.setattr(guest, "get_client", lambda e: record)
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: {"uuid": "different"})
+    with pytest.raises(RuntimeError, match="UUID"):
+        deploy._cascade_identity(node, 97, lab=True)
+    assert not record["inboundIds"]
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: {"uuid": key})
+    monkeypatch.setattr(guest, "api", lambda ep, data: record.update(data))
+    assert deploy._cascade_identity(node, 97, lab=True) == key
+    assert record["inboundIds"] == [97]
