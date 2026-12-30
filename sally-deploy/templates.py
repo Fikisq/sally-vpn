@@ -9,6 +9,12 @@ INTERNAL_PANEL_PORT = 20530
 DEFAULT_SUB_UA_REGEX = r"(?i)^(happ|incy|v2raytun)([ /]|$)"
 
 
+def public_url(domain: str, port: int, path: str = "/") -> str:
+    norm_path = path if path.startswith("/") else "/" + path
+    port_part = "" if int(port) == 443 else f":{int(port)}"
+    return f"https://{domain}{port_part}{norm_path}"
+
+
 def build_vless_tcp_inbound(
     node: dict,
     *,

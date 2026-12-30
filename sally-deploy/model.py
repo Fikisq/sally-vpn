@@ -10,6 +10,8 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import templates
+
 DECOY_THEMES = {
     "minimal": "Минимальная страница-заглушка",
     "sally": "Sally · главная страница",
@@ -109,10 +111,7 @@ def reserve_name(node: dict) -> str:
     return "🇷🇺 Запас " + (stripped or node["id"])
 
 
-def public_url(domain: str, port: int, path: str = "/") -> str:
-    norm_path = path if path.startswith("/") else "/" + path
-    port_part = "" if int(port) == 443 else f":{int(port)}"
-    return f"https://{domain}{port_part}{norm_path}"
+public_url = templates.public_url
 
 
 def _check_port(value, label: str) -> int:

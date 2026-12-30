@@ -528,3 +528,22 @@ def test_web_preserves_existing_custom_site_index(plan, tmp_path, monkeypatch):
     assert custom_site.read_text(encoding="utf-8") == "<h1>My Custom Mirror</h1>"
     cascade_site = www / plan["nodes"][0]["cascade_domain"] / "index.html"
     assert cascade_site.is_file()
+
+
+def test_configure_master_subscriptions_uses_custom_entry_port(plan, monkeypatch):
+    custom = copy.deepcopy(plan)
+    custom["master"]["ports"]["entry"] = 4443
+    posted = []
+
+    def fake_api(ep, data=None, method=None):
+        if ep == "setting/update":
+            posted.append(data)
+        return {}
+
+    monkeypatch.setattr(guest, "api", fake_api)
+    monkeypatch.setattr(guest, "run", lambda *a, **k: "")
+    monkeypatch.setattr(guest, "wait_panel", lambda: None)
+    profile = {"Name": "Test", "ProxySites": ["domain:master.sally.test"]}
+    guest.configure_master_subscriptions(custom, profile=profile)
+    assert posted[0]["subURI"] == "https://master.sally.test:4443/sub/"
+    assert posted[0]["subJsonURI"] == "https://master.sally.test:4443/sub-json/"

@@ -704,8 +704,9 @@ def configure_master_subscriptions(plan: dict, *, profile: dict) -> dict:
         updated["subPath"] = master["sub_path"]
         updated["subJsonEnable"] = True
         updated["subJsonPath"] = master["sub_json_path"]
-        updated["subURI"] = f"https://{domain}{master['sub_path']}"
-        updated["subJsonURI"] = f"https://{domain}{master['sub_json_path']}"
+        entry_port = master["ports"]["entry"]
+        updated["subURI"] = templates.public_url(domain, entry_port, master["sub_path"])
+        updated["subJsonURI"] = templates.public_url(domain, entry_port, master["sub_json_path"])
         updated["subJsonAutoDetect"] = True
         updated["subJsonUserAgentRegex"] = templates.DEFAULT_SUB_UA_REGEX
         updated["subJsonRoutingRules"] = templates.build_happ_routing_uri(profile, domain)
