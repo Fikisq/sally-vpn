@@ -959,7 +959,8 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False, force_loca
     remaining_managed, _ = model.split_nodes(updated["nodes"])
 
     remote_cleanup = (not force_local) and (wipe_host or model.is_existing_node(target))
-    ssh_targets = [] if cleaning else remaining_managed.copy()
+    peers = [] if force_local or cleaning else remaining_managed
+    ssh_targets = peers.copy()
     if remote_cleanup:
         ssh_targets.append(target)
     with connections(ssh_targets, lab=lab):
@@ -971,7 +972,7 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False, force_loca
             if not checkpoint:
                 links = _snapshot_assignments(node_rec["id"]) if node_rec and preserve else []
                 STATE_DB.save_plan(plan, step="remove:" + suffix, snapshot=(target, links))
-            _remove_from_master(target, node_rec, updated, preserve)
+            _remove_from_master(target, node_rec, updated, preserve, peers)
             if remote_cleanup:
                 STATE_DB.save_plan(plan, step="cleanup:" + suffix)
         if remote_cleanup:
@@ -980,13 +981,15 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False, force_loca
             elif wipe_host:
                 call(target, "teardown", lab=lab)
         STATE_DB.save_plan(updated)
+    if force_local and remaining_managed:
+        print(f"Проверьте правила UFW для {target['ip']} на нодах: "
+              + ", ".join(h["id"] for h in remaining_managed))
     return updated
 
 
-def _remove_from_master(target, node_rec, updated, preserve):
+def _remove_from_master(target, node_rec, updated, preserve, peers):
     node_id = target["id"]
     master, lab = updated["master"], updated["lab"]
-    managed, _ = model.split_nodes(updated["nodes"])
     trusted = model.cluster_trusted_ips(updated)
     sync_sally_failover_profile(updated)
     if node_rec and preserve:
@@ -1014,7 +1017,7 @@ def _remove_from_master(target, node_rec, updated, preserve):
 
     # Rebuild master Caddy/HAProxy without removed cascade and update UFW peers.
     call(master, "web", plan=updated, lab=lab)
-    parallel([master, *managed], lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
+    parallel([master, *peers], lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
 
 
 def uninstall(plan: dict, *, force_local: bool = False) -> None:

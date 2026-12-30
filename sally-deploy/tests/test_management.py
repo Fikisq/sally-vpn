@@ -1376,7 +1376,7 @@ def test_remove_node_force_local_unblocks_dead_existing_node_and_stuck_checkpoin
 
     # 1. Direct force_local removes dead external node without SSH to it
     updated = deploy.remove_node(plan_ext, "dead_ext", wipe_host=False, force_local=True)
-    assert "dead_ext" not in ssh_seen
+    assert ssh_seen == []
     assert "dead_ext" not in [n["id"] for n in updated["nodes"]]
     assert deploy.STATE_DB.pending_removal() is None
 
@@ -1534,3 +1534,32 @@ def test_retry_retired_tokens(tmp_path, monkeypatch, detach):
         assert retry() == {}
         assert db.execute("SELECT name FROM api_tokens").fetchall() == ([] if detach else [(new,)])
     assert guest._sync_slots(ip)[1] == ({} if detach else {"active": new})
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_local_remove_with_two_offline_nodes(plan, monkeypatch, resume):
+    ops = []
+
+    def call(host, op, **kwargs):
+        ops.append((host["id"], op))
+        if host["id"] != "master":
+            raise RuntimeError("offline")
+
+    monkeypatch.setattr(deploy, "call", call)
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    monkeypatch.setattr(guest, "api", lambda ep, *a: {
+        "inbounds/list": [], "nodes/list": [],
+        "xray/": {"xraySetting": {"outbounds": []}, "testUrl": ""},
+        "server/status": {"xray": {"state": "running"}},
+    }.get(ep, {}))
+    if resume:
+        deploy.STATE_DB.save_plan(plan, step="remove:germany:1")
+    else:
+        with pytest.raises(RuntimeError, match="offline"):
+            deploy.remove_node(plan, "germany")
+        assert deploy.STATE_DB.pending_removal() is None
+        ops.clear()
+    result = deploy.remove_node(plan, "germany", force_local=True)
+    assert {h["id"] for h in result["nodes"]} == {"netherlands", "finland"}
+    assert ops == [("master", "web"), ("master", "update_ufw_peers")]
+    assert deploy.STATE_DB.pending_removal() is None

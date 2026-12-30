@@ -409,6 +409,12 @@ LOCAL_UNINSTALL = (
 )
 
 
+LOCAL_REMOVE = (
+    "Удалить ноду только с мастера без SSH? Службы, токены и правила UFW на нодах "
+    "останутся. Проверьте их вручную, включая доверие к удаляемому IP."
+)
+
+
 def run_manage_menu(plan: dict) -> None:
     while True:
         checkpoint = deploy.STATE_DB.pending_removal()
@@ -421,8 +427,7 @@ def run_manage_menu(plan: dict) -> None:
                 return
             force_local = action == "2"
             if force_local and not ask_yes(
-                LOCAL_UNINSTALL if step == "uninstall" else
-                "Токены sally-node-sync-* и правило UFW на недоступной ноде останутся — удалите их вручную, если сервер жив. Продолжить?",
+                LOCAL_UNINSTALL if step == "uninstall" else LOCAL_REMOVE,
                 default=False,
             ):
                 return
@@ -514,12 +519,7 @@ def run_manage_menu(plan: dict) -> None:
                         plan = deploy.remove_node(plan, host["id"], wipe_host=wipe)
                     except (ValueError, RuntimeError, OSError) as exc:
                         print(f"  Ошибка · {exc}")
-                        prompt = (
-                            "Удалить ноду только с мастера без SSH? (Токен sally-node-sync-* и правило UFW на ноде останутся)"
-                            if model.is_existing_node(host)
-                            else "Удалить ноду только с мастера без SSH? (Службы Sally на самой ноде останутся)"
-                        )
-                        if (wipe or model.is_existing_node(host)) and ask_yes(prompt, default=False):
+                        if ask_yes(LOCAL_REMOVE, default=False):
                             plan = deploy.remove_node(plan, host["id"], wipe_host=False, force_local=True)
             elif choice == "7":
                 mode = ask("1 — Xray, 2 — все службы Sally, 0 — назад", "0")
