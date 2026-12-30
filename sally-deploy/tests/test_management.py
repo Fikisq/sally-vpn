@@ -443,3 +443,26 @@ def test_menu_choice_2_strips_new_password(plan, monkeypatch):
     )
     sally.run_manage_menu(copy.deepcopy(plan))
     assert called == [("", "secret123")]
+
+
+def test_public_url_includes_non_standard_entry_port(plan, monkeypatch, capsys):
+    assert model.public_url("master.example.com", 443, "/sub/") == "https://master.example.com/sub/"
+    assert model.public_url("master.example.com", 4443, "/sub/") == "https://master.example.com:4443/sub/"
+
+    custom = copy.deepcopy(plan)
+    custom["master"]["ports"]["entry"] = 4443
+    monkeypatch.setattr(
+        deploy,
+        "call",
+        lambda *a, **k: {"path": "/base/", "services": {"x-ui": "active"}},
+    )
+    sally.show_status(custom)
+    out = capsys.readouterr().out
+    assert "https://master.sally.test:4443/sub/" in out
+    assert "https://master.sally.test:4443/sub-json/" in out
+
+    seen = []
+    monkeypatch.setattr(deploy, "package_bot_bundle", lambda root: b"tgz")
+    monkeypatch.setattr(deploy, "call", lambda h, op, **args: seen.append(args))
+    deploy._deploy_bot_if_enabled(custom, bot_secrets=None, web_base_path="/base/")
+    assert seen[0]["subscription_base"] == "https://master.sally.test:4443/sub/"

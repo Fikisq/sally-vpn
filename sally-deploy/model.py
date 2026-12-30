@@ -109,6 +109,12 @@ def reserve_name(node: dict) -> str:
     return "🇷🇺 Запас " + (stripped or node["id"])
 
 
+def public_url(domain: str, port: int, path: str = "/") -> str:
+    norm_path = path if path.startswith("/") else "/" + path
+    port_part = "" if int(port) == 443 else f":{int(port)}"
+    return f"https://{domain}{port_part}{norm_path}"
+
+
 def _check_port(value, label: str) -> int:
     if type(value) is not int or not 1 <= value <= 65535:
         raise ValueError(f"Некорректный порт ({label})")

@@ -650,9 +650,9 @@ def _deploy_bot_if_enabled(
     bundle_b64 = base64.b64encode(bundle_bytes).decode("ascii")
     sub_base = (
         bot_cfg.get("subscription_base")
-        or f"https://{master['domain']}{master['sub_path']}"
+        or model.public_url(master["domain"], master["ports"]["entry"], master["sub_path"])
     )
-    panel_url = f"https://{master['domain']}:{master['ports']['panel']}{web_base_path}"
+    panel_url = model.public_url(master["domain"], master["ports"]["panel"], web_base_path)
     args = {
         "bundle_b64": bundle_b64,
         "lab": lab,
@@ -903,7 +903,7 @@ def reset_path(plan, host):
                 guest.api(f"nodes/update/{record['id']}", {**payload, "basePath": path})
                 probe_node(record["id"])
             if bot:
-                url = f"https://{host['domain']}:{host['ports']['panel']}{path}"
+                url = model.public_url(host["domain"], host["ports"]["panel"], path)
                 call(bot, "bot_url", url=url, lab=lab)
 
         try:

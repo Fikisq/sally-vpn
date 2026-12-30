@@ -278,14 +278,14 @@ def show_status(plan):
         try:
             with deploy.connections([host], lab=lab):
                 info = deploy.call(host, "status", lab=lab, has_bot=plan["bot"]["host"] == host["id"])
-            url = f"https://{host['domain']}:{host['ports']['panel']}{info['path']}"
+            url = model.public_url(host["domain"], host["ports"]["panel"], info["path"])
             print(f"  {host['id']} · {url} · {host['login']} · {host.get('transport', 'мастер')}")
             print("    " + " · ".join(f"{key}={value}" for key, value in info["services"].items()))
         except (RuntimeError, OSError, ValueError) as exc:
             print(f"  {host['id']} · статус недоступен ({type(exc).__name__})")
     if master["subscriptions"]:
         for key in ("sub_path", "sub_json_path"):
-            print(f"  Подписки · https://{master['domain']}{master[key]}")
+            print(f"  Подписки · {model.public_url(master['domain'], master['ports']['entry'], master[key])}")
 
 
 def select_hosts(plan, *, nodes_only=False, multiple=False):
