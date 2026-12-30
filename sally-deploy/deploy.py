@@ -939,7 +939,7 @@ def changed_transport(node, inbound, transport):
     return ib
 
 
-def sync_transport(node, db_id, ib):
+def sync_transport(node, db_id, ib, *, restore_outbound=None):
     probe_node(db_id)
     stream = ib["streamSettings"]
     network = stream["network"]
@@ -958,12 +958,18 @@ def sync_transport(node, db_id, ib):
     else:
         raise RuntimeError("На мастере не обновился транспорт")
     if not node.get("cascade_domain"):
-        return
+        return None
     tpl, test_url = guest.read_xray()
     tag = "cascade-" + node["id"]
-    outbound = next((o for o in tpl["outbounds"] if o.get("tag") == tag), None)
-    if not outbound:
+    idx = next((i for i, o in enumerate(tpl["outbounds"]) if o.get("tag") == tag), None)
+    if idx is None:
         raise RuntimeError("Не найден " + tag)
+    original = copy.deepcopy(tpl["outbounds"][idx])
+    if restore_outbound is not None:
+        tpl["outbounds"][idx] = copy.deepcopy(restore_outbound)
+        guest.write_xray(tpl, test_url)
+        return original
+    outbound = tpl["outbounds"][idx]
     settings = outbound["settings"]
     user = settings["vnext"][0]["users"][0] if "vnext" in settings else settings
     rs = stream["realitySettings"]
@@ -971,9 +977,18 @@ def sync_transport(node, db_id, ib):
         {**node, "transport": network}, client_uuid=user["id"], public_key=rs["settings"]["publicKey"],
         short_id=rs["shortIds"][0], xhttp_path=path,
     )
-    outbound["streamSettings"] = updated["streamSettings"]
+    out_stream = dict(outbound.get("streamSettings") or {})
+    out_stream["network"] = updated["streamSettings"]["network"]
+    out_stream.pop("tcpSettings", None)
+    out_stream.pop("xhttpSettings", None)
+    if "xhttpSettings" in updated["streamSettings"]:
+        out_stream["xhttpSettings"] = updated["streamSettings"]["xhttpSettings"]
+    out_stream.setdefault("security", updated["streamSettings"]["security"])
+    out_stream.setdefault("realitySettings", updated["streamSettings"]["realitySettings"])
+    outbound["streamSettings"] = out_stream
     user["flow"] = updated["settings"]["flow"]
     guest.write_xray(tpl, test_url)
+    return original
 
 
 def switch_node_transport(plan, node, transport):
@@ -986,19 +1001,20 @@ def switch_node_transport(plan, node, transport):
         if node["transport"] == transport:
             return
         new = changed_transport(node, old, transport)
+        saved_outbound = None
         try:
             result = call(node, "update_vless", lab=lab, inbound=new)
             if (result["streamSettings"]["network"] != transport
                     or result["streamSettings"]["realitySettings"] != old["streamSettings"]["realitySettings"]):
                 raise RuntimeError("Нода не приняла новый транспорт")
-            sync_transport(node, db_id, result)
+            saved_outbound = sync_transport(node, db_id, result)
             changed = copy.deepcopy(plan)
             next(n for n in changed["nodes"] if n["id"] == node["id"])["transport"] = transport
             STATE_DB.save_plan(changed)
         except Exception as exc:
             try:
                 call(node, "update_vless", lab=lab, inbound=old)
-                sync_transport(node, db_id, old)
+                sync_transport(node, db_id, old, restore_outbound=saved_outbound)
             except Exception as rollback:  # noqa: BLE001 - preserve both failures
                 raise RuntimeError(f"Не удалось подтвердить откат транспорта: {rollback}") from exc
             raise

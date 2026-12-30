@@ -139,7 +139,7 @@ def test_switch_node_transport_rolls_back(plan, monkeypatch):
     monkeypatch.setattr(deploy, "call", call)
     monkeypatch.setattr(deploy, "node_record", lambda n: {"id": 11})
 
-    def sync(*args):
+    def sync(*args, **kwargs):
         if len(applied) == 1:
             raise RuntimeError("sync")
 
@@ -337,3 +337,48 @@ def test_set_panel_path_preserves_custom_sites_and_haproxy(plan, tmp_path, monke
     guest.set_panel_path(plan["master"], "/freshpath/", plan=plan, lab=True)
     assert replaced == ["caddy"]
     assert not any("index.html" in p for p in saved_paths)
+
+
+def test_switch_node_transport_preserves_custom_sockopt_and_restores_exact_outbound(plan, monkeypatch):
+    node = plan["nodes"][0]
+    ib_old = templates.build_vless_tcp_inbound(node, private_key="key", public_key="pub", short_ids=["aa"])
+    ib_old["id"] = 10
+    ib_old["nodeId"] = 11
+    current_ib = [copy.deepcopy(ib_old)]
+
+    orig_outbound = templates.build_cascade_outbound(node, client_uuid="u1", public_key="pub", short_id="aa")
+    orig_outbound["streamSettings"]["sockopt"] = {"mark": 255, "tcpFastOpen": True}
+    orig_outbound["customMeta"] = "keep-me"
+    tpl_state = {"outbounds": [copy.deepcopy(orig_outbound)]}
+
+    def fake_call(host, op, **args):
+        if op == "vless":
+            return copy.deepcopy(current_ib[0])
+        if op == "update_vless":
+            updated = copy.deepcopy(args["inbound"])
+            updated["nodeId"] = 11
+            current_ib[0] = updated
+            return copy.deepcopy(updated)
+        return {}
+
+    monkeypatch.setattr(deploy, "call", fake_call)
+    monkeypatch.setattr(deploy, "node_record", lambda n: {"id": 11})
+    monkeypatch.setattr(guest, "api", lambda ep, *a: [copy.deepcopy(current_ib[0])] if ep == "inbounds/list" else {"status": "online"})
+    monkeypatch.setattr(guest, "read_xray", lambda: (copy.deepcopy(tpl_state), "test"))
+
+    def fake_write(tpl, url):
+        tpl_state["outbounds"] = copy.deepcopy(tpl["outbounds"])
+
+    monkeypatch.setattr(guest, "write_xray", fake_write)
+    monkeypatch.setattr(deploy.STATE_DB, "save_plan", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("sqlite fail")))
+
+    with pytest.raises(RuntimeError, match="sqlite fail"):
+        deploy.switch_node_transport(plan, node, "xhttp")
+    assert tpl_state["outbounds"][0] == orig_outbound
+
+    # Happy path preserves sockopt while switching to xhttp
+    monkeypatch.setattr(deploy.STATE_DB, "save_plan", lambda *a, **k: None)
+    deploy.switch_node_transport(plan, node, "xhttp")
+    assert tpl_state["outbounds"][0]["streamSettings"]["network"] == "xhttp"
+    assert tpl_state["outbounds"][0]["streamSettings"]["sockopt"] == {"mark": 255, "tcpFastOpen": True}
+    assert tpl_state["outbounds"][0]["customMeta"] == "keep-me"
