@@ -657,6 +657,16 @@ def configure_node_xray(node: dict, *, lab: bool = False) -> dict:
     }
 
 
+def client_fingerprint(client, protocol):
+    field = {"vless": "uuid", "vmess": "uuid", "hysteria": "auth"}.get(protocol, "password")
+    value = client.get(field)
+    return hashlib.sha256(value.encode()).hexdigest() if value else ""
+
+
+def get_client(email):
+    return api("clients/get?" + urllib.parse.urlencode({"email": email}))
+
+
 def add_cascade_client(node: dict, *, client_uuid: str, email: str) -> dict:
     existing = api("inbounds/list") or []
     vless_ib = next(

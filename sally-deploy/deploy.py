@@ -841,6 +841,34 @@ def add_node(
     return updated
 
 
+def _binding_key(ib):
+    # The master prefixes duplicate remote tags with the current panel node ID.
+    tag = ib["tag"].removeprefix(f"n{ib['nodeId']}-")
+    return {"tag": tag, "protocol": ib["protocol"], "port": ib["port"]}
+
+
+def _snapshot_assignments(node_id):
+    links = []
+    records = {}
+    for ib in guest.api("inbounds/list") or []:
+        if ib.get("nodeId") != node_id:
+            continue
+        for member in (ib.get("settings") or {}).get("clients", []):
+            email = member["email"]
+            if email not in records:
+                records[email] = guest.get_client(email)
+            record = records[email]
+            client = record["client"]
+            if client["email"] != email or ib["id"] not in record["inboundIds"]:
+                raise RuntimeError("Назначения изменились во время чтения. Повторите отсоединение.")
+            links.append({
+                **_binding_key(ib), "inbound_id": ib["id"], "client_id": client["id"],
+                "email": email, "enabled": bool(client["enable"] and ib.get("enable", True)),
+                "fingerprint": guest.client_fingerprint(client, ib["protocol"]),
+            })
+    return links
+
+
 def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
     checkpoint = STATE_DB.pending_removal()
     suffix = f"{node_id}:{int(wipe_host)}"
@@ -866,8 +894,11 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
         node_rec = None if cleaning else _find_node(target)
         parallel(ssh_targets, lambda h: call(h, "preflight", lab=lab))
         if not cleaning:
-            STATE_DB.save_plan(plan, step="remove:" + suffix)
-            _remove_from_master(target, node_rec, updated)
+            preserve = model.is_existing_node(target) or not wipe_host
+            if not checkpoint:
+                links = _snapshot_assignments(node_rec["id"]) if node_rec and preserve else []
+                STATE_DB.save_plan(plan, step="remove:" + suffix, snapshot=(target, links))
+            _remove_from_master(target, node_rec, updated, preserve)
             if remote_cleanup:
                 STATE_DB.save_plan(plan, step="cleanup:" + suffix)
         if model.is_existing_node(target):
@@ -878,13 +909,13 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
     return updated
 
 
-def _remove_from_master(target, node_rec, updated):
+def _remove_from_master(target, node_rec, updated, preserve):
     node_id = target["id"]
     master, lab = updated["master"], updated["lab"]
     managed, _ = model.split_nodes(updated["nodes"])
     trusted = model.cluster_trusted_ips(updated)
     sync_sally_failover_profile(updated)
-    if node_rec and model.is_existing_node(target):
+    if node_rec and preserve:
         # Disable remote pushes before deleting local mirrors. 3x-ui cascades
         # Host deletion by inbound ID, including shared-domain configurations.
         guest.api(f"nodes/setEnable/{node_rec['id']}", {"enable": False})

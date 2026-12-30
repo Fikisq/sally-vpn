@@ -314,9 +314,13 @@ def test_remove_node_detach_vs_wipe(tmp_path, monkeypatch):
         api_log.append(ep)
         if ep == "nodes/list":
             return [{"id": 5, "name": "de", "address": "de.example.com"}]
+        if ep == "clients/get?email=one":
+            return {"client": {"id": 32, "email": "one", "uuid": "private-value", "enable": True},
+                    "inboundIds": [10]}
         if ep == "inbounds/list":
             return [
-                {"id": 10, "nodeId": 5, "port": 443, "protocol": "vless"},
+                {"id": 10, "nodeId": 5, "port": 443, "tag": "n5-in-443-tcp", "protocol": "vless",
+                 "settings": {"clients": [{"email": "one"}]}},
                 {"id": 20, "nodeId": None, "port": 14443, "protocol": "vless"},
             ]
         if ep == "hosts/raw":
@@ -335,6 +339,14 @@ def test_remove_node_detach_vs_wipe(tmp_path, monkeypatch):
     after_detach = deploy.remove_node(plan, "de", wipe_host=False)
     assert [n["id"] for n in after_detach["nodes"]] == ["fi"]
     assert ("de", "teardown") not in events
+    assert api_log.index("nodes/setEnable/5") < api_log.index("inbounds/del/10")
+    node = plan["nodes"][0]
+    saved = model.StateDB(state_db.path).assignments(node)
+    assert len(saved) == 1
+    assert saved[0]["client_id"] == 32 and saved[0]["inbound_id"] == 10
+    assert saved[0]["tag"] == "in-443-tcp"
+    assert "private-value" not in repr(saved)
+    assert not state_db.assignments({**node, "domain": "other.example.com"})
     assert api_log.index("inbounds/del/10") < api_log.index("nodes/del/5")
     assert "inbounds/del/20" in api_log
 

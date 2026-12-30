@@ -1211,3 +1211,33 @@ def test_menu_resume_preserves_cleanup_choice(plan, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt: "1" if "продолжить" in prompt.lower() else "0")
     sally.run_manage_menu(plan)
     assert calls == [("germany", True)]
+
+
+def test_detach_retry_preserves_first_snapshot(plan, monkeypatch):
+    node = plan["nodes"][0]
+    node.update(mode="existing", cascade_domain="", cascade_port=None)
+    plan = model.normalize_plan(plan)
+    deploy.STATE_DB.save_plan(plan)
+    ibs = [{"id": 42, "nodeId": 77, "port": 443, "protocol": "vless", "tag": "in-443-tcp",
+            "settings": {"clients": [{"email": "one"}]}}]
+
+    def api(ep, *args):
+        if ep == "nodes/list":
+            return [{"id": 77, "name": node["id"], "address": node["domain"]}]
+        if ep == "inbounds/list":
+            return ibs.copy()
+        if ep == "clients/get?email=one":
+            return {"client": {"email": "one", "id": 32, "uuid": "private-value", "enable": True},
+                    "inboundIds": [42]}
+        if ep == "inbounds/del/42":
+            ibs.clear()
+            raise RuntimeError("reply lost")
+        return {}
+
+    monkeypatch.setattr(guest, "api", api)
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    with pytest.raises(RuntimeError, match="reply lost"):
+        deploy.remove_node(plan, node["id"])
+    deploy.remove_node(plan, node["id"])
+    assert deploy.STATE_DB.assignments(node)[0]["client_id"] == 32

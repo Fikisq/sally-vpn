@@ -456,7 +456,21 @@ class StateDB:
             "CREATE TABLE IF NOT EXISTS runs("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, plan TEXT NOT NULL, step TEXT NOT NULL)"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS assignments("
+            "node_id TEXT PRIMARY KEY, domain TEXT NOT NULL, ip TEXT NOT NULL, links TEXT NOT NULL)"
+        )
         return conn
+
+    def assignments(self, node):
+        if not self.path.is_file():
+            return []
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT links FROM assignments WHERE node_id=? AND domain=? AND ip=?",
+                (node["id"], node["domain"], node["ip"]),
+            ).fetchone()
+        return json.loads(row[0]) if row else []
 
     def start_run(self, plan: dict) -> int:
         _assert_no_secrets(plan)
@@ -472,12 +486,19 @@ class StateDB:
             conn.execute("UPDATE runs SET step=? WHERE id=?", (step, run_id))
             conn.commit()
 
-    def save_plan(self, plan: dict, step: str = "ready") -> None:
+    def save_plan(self, plan: dict, step: str = "ready", *, snapshot=None) -> None:
         _assert_no_secrets(plan)
         normalized = normalize_plan(plan)
         payload = json.dumps(normalized, ensure_ascii=False)
         ts = datetime.datetime.now(datetime.UTC).isoformat()
         with closing(self._connect()) as conn:
+            if snapshot is not None:
+                node, links = snapshot
+                _assert_no_secrets(links)
+                conn.execute(
+                    "INSERT OR REPLACE INTO assignments(node_id,domain,ip,links) VALUES(?,?,?,?)",
+                    (node["id"], node["domain"], node["ip"], json.dumps(links)),
+                )
             conn.execute("INSERT INTO runs(ts, plan, step) VALUES(?, ?, ?)", (ts, payload, step))
             conn.commit()
 
@@ -507,4 +528,5 @@ class StateDB:
             return
         with closing(self._connect()) as conn:
             conn.execute("DELETE FROM runs")
+            conn.execute("DELETE FROM assignments")
             conn.commit()
