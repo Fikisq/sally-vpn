@@ -405,6 +405,24 @@ def current_credentials(host):
 
 def run_manage_menu(plan: dict) -> None:
     while True:
+        checkpoint = deploy.STATE_DB.pending_removal()
+        if checkpoint:
+            step, saved = checkpoint
+            label = "всей инфраструктуры" if step == "uninstall" else "ноды " + step.split(":")[1]
+            print(f"Не завершено удаление {label}. Проверьте доступ по SSH.")
+            if ask("1 — продолжить удаление, 0 — выход", "0") != "1":
+                return
+            try:
+                if step == "uninstall":
+                    deploy.uninstall(saved)
+                    shortcut(saved["lab"], remove=True)
+                else:
+                    _, nid, wipe = step.split(":")
+                    deploy.remove_node(saved, nid, wipe_host=wipe == "1")
+                print("Удаление завершено.")
+            except (ValueError, RuntimeError, OSError) as exc:
+                print(f"Ошибка · {exc}")
+            return
         print("""
 === Sally VPN ===
   1. Настройки, ссылки и статус
@@ -498,6 +516,9 @@ def main(argv: list[str] | None = None) -> int:
     existing = deploy.STATE_DB.load_plan()
     if existing is not None and existing.get("lab") is not args.lab:
         raise SystemExit("Режим запуска не совпадает с сохранённым планом. Проверьте --lab.")
+
+    if (args.add_node or args.plan) and deploy.STATE_DB.pending_removal():
+        raise SystemExit("Сначала завершите начатое удаление через меню Sally.")
 
     if args.uninstall:
         if not (args.lab and args.yes_lab):

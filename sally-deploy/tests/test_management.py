@@ -318,7 +318,8 @@ def test_attach_existing_node_validates_version_db_ufw_and_token(tmp_path, monke
     assert any("comment" in c and "sally-node-sync" in c for c in calls)
 
 
-def test_retry_and_cleanup_scoped_tokens(tmp_path, monkeypatch):
+@pytest.mark.parametrize("crash", ["registered", "unacknowledged", "revoking"])
+def test_retry_and_cleanup_scoped_tokens(tmp_path, monkeypatch, crash):
     monkeypatch.setattr(guest, "ETC_XUI", tmp_path)
     monkeypatch.setattr(guest, "PANEL", tmp_path)
     monkeypatch.setattr(guest.shutil, "which", lambda cmd: None)
@@ -328,8 +329,11 @@ def test_retry_and_cleanup_scoped_tokens(tmp_path, monkeypatch):
         con.execute("CREATE TABLE api_tokens(name TEXT PRIMARY KEY, scope TEXT)")
         con.execute("INSERT INTO api_tokens VALUES('sally-node-sync-other', 'node-sync')")
 
+    issued = []
+
     def cli(*a, **kwargs):
         if "-getApiToken" in a:
+            issued.append(a[a.index("-tokenName") + 1])
             with closing(sqlite3.connect(db)) as con, con:
                 con.execute("INSERT OR REPLACE INTO api_tokens VALUES(?, 'node-sync')", (a[a.index("-tokenName") + 1],))
             return "apiToken: test-only"
@@ -345,9 +349,31 @@ def test_retry_and_cleanup_scoped_tokens(tmp_path, monkeypatch):
     first = guest.handle("attach_existing_node", node, args)
     guest.handle("confirm_existing_node", node, {**args, "slot": first["slot"]})
     active = names()
-    for _ in range(3):
-        info = guest.handle("attach_existing_node", node, args)
-        assert names() > active and len(names()) == 3
+    info = guest.handle("attach_existing_node", node, args)
+    assert names() > active and len(names()) == 3
+    registered = {**args, "slot": info["slot"], "db_id": 77}
+    if crash != "unacknowledged":
+        guest.handle("registered_existing_node", node, registered)
+    if crash == "revoking":
+        with monkeypatch.context() as mp:
+            def crash_before_revoke(names):
+                raise OSError("crash")
+
+            mp.setattr(guest, "_revoke_slots", crash_before_revoke)
+            with pytest.raises(OSError):
+                guest.handle("confirm_existing_node", node, registered)
+        assert guest._sync_slots(args["master_ip"])[1]["active"] == info["slot"]
+    before = len(issued)
+    retry = guest.handle("attach_existing_node", node, args)
+    assert info["slot"] not in issued[before:]
+    if crash in ("registered", "revoking"):
+        assert retry["db_id"] == 77 and len(issued) == before
+    if crash == "unacknowledged":
+        for _ in range(2):
+            assert info["slot"] in names()
+            retry = guest.handle("attach_existing_node", node, args)
+        assert len(set(issued)) == len(issued)
+    info = retry
     guest.handle("confirm_existing_node", node, {**args, "slot": info["slot"]})
     assert names() == {"sally-node-sync-other", info["slot"]}
     guest.handle("attach_existing_node", node, args)
@@ -1114,3 +1140,74 @@ def test_parallel_reports_error_before_slow_host_finishes(monkeypatch):
     assert seen == [True]
     assert "fast: failed" in str(err.value)
     assert "slow: second failure" in str(err.value)
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_preflight_stops_before_writes(plan, monkeypatch, full):
+    ext = model.make_node(node_id="ext", ip="192.168.128.20", domain="ext.sally.test", name="Ext",
+                          mode="existing", ssh_key="/key")
+    plan = model.add_node_to_plan(plan, ext)
+    deploy.STATE_DB.save_plan(plan)
+    events = []
+
+    def call(host, op, **kwargs):
+        if host["id"] == "ext":
+            raise RuntimeError("SSH down")
+        if op != "preflight":
+            events.append(op)
+
+    monkeypatch.setattr(deploy, "call", call)
+    monkeypatch.setattr(guest, "api", lambda ep, *a: [] if ep == "nodes/list" else events.append(ep))
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: events.append("sync"))
+    with pytest.raises(RuntimeError, match="SSH down"):
+        if full:
+            deploy.uninstall(plan)
+        else:
+            deploy.remove_node(plan, "ext")
+    assert events == []
+    assert deploy.STATE_DB.pending_removal() is None
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_disconnect_after_preflight_resumes_from_sqlite(plan, monkeypatch, full):
+    ext = model.make_node(node_id="ext", ip="192.168.128.20", domain="ext.sally.test", name="Ext",
+                          mode="existing", ssh_key="/key")
+    plan = model.add_node_to_plan(plan, ext)
+    deploy.STATE_DB.save_plan(plan)
+    calls = []
+
+    def call(host, op, **kwargs):
+        calls.append((host["id"], op))
+        if op == "detach_existing_node" and calls.count(("ext", op)) == 1:
+            raise RuntimeError("connection lost")
+        return {}
+
+    monkeypatch.setattr(deploy, "call", call)
+    monkeypatch.setattr(guest, "api", lambda *a: [])
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    with pytest.raises(RuntimeError, match="connection lost"):
+        if full:
+            deploy.uninstall(plan)
+        else:
+            deploy.remove_node(plan, "ext")
+    assert not any(op == "teardown" for _, op in calls)
+    monkeypatch.setattr(deploy, "STATE_DB", model.StateDB(deploy.STATE_DB.path))
+    assert deploy.STATE_DB.pending_removal()
+    if full:
+        deploy.uninstall(plan)
+        assert deploy.STATE_DB.load_plan() is None
+    else:
+        deploy.remove_node(plan, "ext")
+        assert calls.count(("master", "web")) == 1
+        assert ext["id"] not in [n["id"] for n in deploy.STATE_DB.load_plan()["nodes"]]
+    assert deploy.STATE_DB.pending_removal() is None
+
+
+def test_menu_resume_preserves_cleanup_choice(plan, monkeypatch):
+    deploy.STATE_DB.save_plan(plan)
+    deploy.STATE_DB.save_plan(plan, step="cleanup:germany:1")
+    calls = []
+    monkeypatch.setattr(deploy, "remove_node", lambda p, nid, wipe_host: calls.append((nid, wipe_host)))
+    monkeypatch.setattr("builtins.input", lambda prompt: "1" if "продолжить" in prompt.lower() else "0")
+    sally.run_manage_menu(plan)
+    assert calls == [("germany", True)]

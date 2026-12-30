@@ -689,6 +689,16 @@ def _attach_existing(node, master_ip, lab):
     return info
 
 
+def _register_existing(node, master_ip, lab, info):
+    if "db_id" in info:
+        if node_record(node)["id"] != info["db_id"]:
+            raise RuntimeError("Изменилась запись ноды во время регистрации")
+        return info["db_id"]
+    db_id = _register_node(node, info["node_sync_token"], lab=lab, path=info["web_base_path"])
+    call(node, "registered_existing_node", master_ip=master_ip, slot=info["slot"], db_id=db_id, lab=lab)
+    return db_id
+
+
 def _confirm_existing(node, master_ip, lab, db_id, info):
     probe_node(db_id)
     call(node, "confirm_existing_node", master_ip=master_ip, lab=lab, slot=info["slot"])
@@ -752,9 +762,7 @@ def install(
                 }
                 for n in existing_nodes:
                     info = attached[n["id"]]
-                    node_db_ids[n["id"]] = _register_node(
-                        n, info["node_sync_token"], lab=lab, path=info["web_base_path"]
-                    )
+                    node_db_ids[n["id"]] = _register_existing(n, master["ip"], lab, info)
                 _wait_nodes_online(node_db_ids)
                 for n in managed_nodes:
                     _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
@@ -798,7 +806,7 @@ def add_node(
         with connections(ssh_nodes, lab=lab):
             info = _attach_existing(added, master["ip"], lab)
             parallel(managed_peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
-            node_db_id = _register_node(added, info["node_sync_token"], lab=lab, path=info["web_base_path"])
+            node_db_id = _register_existing(added, master["ip"], lab, info)
             _wait_nodes_online({added["id"]: node_db_id})
             _confirm_existing(added, master["ip"], lab, node_db_id, info)
             sync_sally_failover_profile(updated)
@@ -834,6 +842,14 @@ def add_node(
 
 
 def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
+    checkpoint = STATE_DB.pending_removal()
+    suffix = f"{node_id}:{int(wipe_host)}"
+    cleaning = False
+    if checkpoint:
+        step, plan = checkpoint
+        if step not in ("remove:" + suffix, "cleanup:" + suffix):
+            raise RuntimeError("Сначала завершите начатое удаление")
+        cleaning = step.startswith("cleanup:")
     target = next((n for n in plan["nodes"] if n["id"] == node_id), None)
     if target is None:
         raise ValueError(f"Нода {node_id!r} не найдена в плане")
@@ -841,59 +857,79 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
     lab = bool(updated["lab"])
     master = updated["master"]
     remaining_managed, _ = model.split_nodes(updated["nodes"])
-    remaining = [master, *remaining_managed]
-    trusted = model.cluster_trusted_ips(updated)
 
-    ssh_targets = remaining_managed.copy()
-    if wipe_host or model.is_existing_node(target):
+    remote_cleanup = wipe_host or model.is_existing_node(target)
+    ssh_targets = [] if cleaning else remaining_managed.copy()
+    if remote_cleanup:
         ssh_targets.append(target)
     with connections(ssh_targets, lab=lab):
-        node_rec = _find_node(target)
-        sync_sally_failover_profile(updated)
-        if node_rec and model.is_existing_node(target):
-            # Disable remote pushes before deleting local mirrors. 3x-ui cascades
-            # Host deletion by inbound ID, including shared-domain configurations.
-            guest.api(f"nodes/setEnable/{node_rec['id']}", {"enable": False})
-        inbounds = guest.api("inbounds/list") or []
-        if target.get("cascade_port"):
-            for ib in inbounds:
-                if ib.get("nodeId") is None and ib.get("port") == target["cascade_port"]:
-                    guest.api(f"inbounds/del/{ib['id']}", {})
-            tpl, test_url = guest.read_xray()
-            tag = f"cascade-{node_id}"
-            tpl["outbounds"] = [o for o in (tpl.get("outbounds") or []) if o.get("tag") != tag]
-            routing = dict(tpl.get("routing") or {})
-            routing["rules"] = [r for r in (routing.get("rules") or []) if r.get("outboundTag") != tag]
-            tpl["routing"] = routing
-            guest.write_xray(tpl, test_url)
-
-        if node_rec is not None:
-            for ib in inbounds:
-                if ib.get("nodeId") == node_rec["id"]:
-                    guest.api(f"inbounds/del/{ib['id']}", {})
-            guest.api(f"nodes/del/{node_rec['id']}", {})
-
-        # Rebuild master Caddy/HAProxy without removed cascade and update UFW peers.
-        call(master, "web", plan=updated, lab=lab)
-        parallel(remaining, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
-
+        node_rec = None if cleaning else _find_node(target)
+        parallel(ssh_targets, lambda h: call(h, "preflight", lab=lab))
+        if not cleaning:
+            STATE_DB.save_plan(plan, step="remove:" + suffix)
+            _remove_from_master(target, node_rec, updated)
+            if remote_cleanup:
+                STATE_DB.save_plan(plan, step="cleanup:" + suffix)
         if model.is_existing_node(target):
             call(target, "detach_existing_node", master_ip=master["ip"], remove_rule=wipe_host, lab=lab)
         elif wipe_host:
             call(target, "teardown", lab=lab)
-
-        STATE_DB.save_plan(updated, step="ready")
+        STATE_DB.save_plan(updated)
     return updated
 
 
+def _remove_from_master(target, node_rec, updated):
+    node_id = target["id"]
+    master, lab = updated["master"], updated["lab"]
+    managed, _ = model.split_nodes(updated["nodes"])
+    trusted = model.cluster_trusted_ips(updated)
+    sync_sally_failover_profile(updated)
+    if node_rec and model.is_existing_node(target):
+        # Disable remote pushes before deleting local mirrors. 3x-ui cascades
+        # Host deletion by inbound ID, including shared-domain configurations.
+        guest.api(f"nodes/setEnable/{node_rec['id']}", {"enable": False})
+    inbounds = guest.api("inbounds/list") or []
+    if target.get("cascade_port"):
+        for ib in inbounds:
+            if ib.get("nodeId") is None and ib.get("port") == target["cascade_port"]:
+                guest.api(f"inbounds/del/{ib['id']}", {})
+        tpl, test_url = guest.read_xray()
+        tag = f"cascade-{node_id}"
+        tpl["outbounds"] = [o for o in (tpl.get("outbounds") or []) if o.get("tag") != tag]
+        routing = dict(tpl.get("routing") or {})
+        routing["rules"] = [r for r in (routing.get("rules") or []) if r.get("outboundTag") != tag]
+        tpl["routing"] = routing
+        guest.write_xray(tpl, test_url)
+
+    if node_rec is not None:
+        for ib in inbounds:
+            if ib.get("nodeId") == node_rec["id"]:
+                guest.api(f"inbounds/del/{ib['id']}", {})
+        guest.api(f"nodes/del/{node_rec['id']}", {})
+
+    # Rebuild master Caddy/HAProxy without removed cascade and update UFW peers.
+    call(master, "web", plan=updated, lab=lab)
+    parallel([master, *managed], lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
+
+
 def uninstall(plan: dict) -> None:
-    lab = bool(plan.get("lab"))
-    master = plan["master"]
-    nodes = plan["nodes"]
-    managed_nodes, existing_nodes = model.split_nodes(nodes)
-    with connections(nodes, lab=lab):
-        parallel(managed_nodes, lambda n: call(n, "teardown", lab=lab))
-        parallel(existing_nodes, lambda n: call(n, "detach_existing_node", master_ip=master["ip"], lab=lab))
+    checkpoint = STATE_DB.pending_removal()
+    if checkpoint:
+        step, plan = checkpoint
+        if step != "uninstall":
+            raise RuntimeError("Сначала завершите удаление ноды")
+    lab, master = plan["lab"], plan["master"]
+    managed, external = model.split_nodes(plan["nodes"])
+    with connections(plan["nodes"], lab=lab):
+        parallel(plan["nodes"], lambda h: call(h, "preflight", lab=lab))
+        STATE_DB.save_plan(plan, step="uninstall")
+        for host in external + managed:
+            if model.is_existing_node(host):
+                call(host, "detach_existing_node", master_ip=master["ip"], lab=lab)
+            else:
+                call(host, "teardown", lab=lab)
+            plan = model.remove_node_from_plan(plan, host["id"])
+            STATE_DB.save_plan(plan, step="uninstall")
         call(master, "teardown", lab=lab)
     STATE_DB.clear()
 

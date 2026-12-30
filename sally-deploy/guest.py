@@ -1063,10 +1063,16 @@ def _check_xui_db_readonly(db_path: Path) -> None:
 def _sync_slots(master_ip):
     path = ETC_XUI / f"sally-sync-{ipaddress.IPv4Address(master_ip)}.json"
     slots = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if not isinstance(slots, dict) or set(slots) - {"active", "pending"} or any(
-        not re.fullmatch(r"sally-node-sync-[0-9a-f]{32}", name) for name in slots.values()
-    ):
+    if not isinstance(slots, dict) or set(slots) - {"active", "pending", "retired", "db_id"}:
         raise RuntimeError("Некорректный файл имён токенов Sally")
+    retired = slots.get("retired", [])
+    if not isinstance(retired, list) or ("db_id" in slots and not ("pending" in slots or "active" in slots)):
+        raise RuntimeError("Некорректный этап регистрации ноды")
+    names = [slots[k] for k in ("active", "pending") if k in slots] + retired
+    if any(not isinstance(n, str) or not re.fullmatch(r"sally-node-sync-[0-9a-f]{32}", n) for n in names):
+        raise RuntimeError("Некорректное имя токена Sally")
+    if len(set(names)) != len(names):
+        raise RuntimeError("Повтор имени токена Sally")
     return path, slots
 
 
@@ -1079,14 +1085,26 @@ def _revoke_slots(names):
         db.executemany("DELETE FROM api_tokens WHERE name=? AND scope='node-sync'", [(name,) for name in names])
 
 
-def confirm_existing_node(master_ip, slot):
+def registered_existing_node(master_ip, slot, db_id):
     path, slots = _sync_slots(master_ip)
     if slots.get("pending") != slot:
-        if slots.get("active") == slot:
-            return
         raise RuntimeError("Изменился ожидающий токен ноды")
-    if "active" in slots:
-        _revoke_slots([slots["active"]])
+    save(path, json.dumps({**slots, "db_id": db_id}))
+
+
+def confirm_existing_node(master_ip, slot):
+    path, slots = _sync_slots(master_ip)
+    retired = slots.get("retired", [])
+    if slots.get("pending") == slot:
+        if "active" in slots:
+            retired.append(slots["active"])
+        # Commit before revoke. Interrupted cleanup can repeat the scoped DELETE.
+        slots.pop("pending")
+        slots.update(active=slot, retired=retired)
+        save(path, json.dumps(slots))
+    elif slots.get("active") != slot or "pending" in slots:
+        raise RuntimeError("Изменился ожидающий токен ноды")
+    _revoke_slots(retired)
     save(path, json.dumps({"active": slot}))
 
 
@@ -1145,10 +1163,15 @@ def attach_existing_node(node: dict, *, master_ip: str) -> dict:
         run("ufw", "allow", "from", master_ip, "to", "any", "port", str(port),
             "proto", "tcp", "comment", "sally-node-sync")
 
-    # Persist the name before invoking the CLI so interrupted retries reuse one slot.
-    if "pending" not in slots:
-        slots["pending"] = "sally-node-sync-" + secrets.token_hex(16)
-        save(path, json.dumps(slots))
+    info = {"version": ver_str, "warning": warning, "web_base_path": base_path}
+    if "db_id" in slots:
+        return {**info, "slot": slots.get("pending") or slots["active"], "db_id": slots["db_id"]}
+    if "pending" in slots:
+        # The previous registration response may have been lost. Reissuing by
+        # that name would invalidate the credential already in use on master.
+        slots.setdefault("retired", []).append(slots["pending"])
+    slots["pending"] = "sally-node-sync-" + secrets.token_hex(16)
+    save(path, json.dumps(slots))
     tok_out = run(
         "./x-ui",
         "setting",
@@ -1163,18 +1186,13 @@ def attach_existing_node(node: dict, *, master_ip: str) -> dict:
     if not match:
         raise RuntimeError(f"Не удалось получить node-sync токен на ноде {node['id']}")
 
-    return {
-        "version": ver_str,
-        "warning": warning,
-        "web_base_path": base_path,
-        "node_sync_token": match[1],
-        "slot": slots["pending"],
-    }
+    return {**info, "node_sync_token": match[1], "slot": slots["pending"]}
 
 
 def detach_existing_node(node: dict, *, master_ip: str, remove_rule: bool = True):
     path, slots = _sync_slots(master_ip)
-    _revoke_slots(slots.values())
+    names = [slots[k] for k in ("active", "pending") if k in slots]
+    _revoke_slots(names + slots.get("retired", []))
     path.unlink(missing_ok=True)
     port = node["ports"]["panel"]
     if remove_rule and _master_rule(master_ip, port) == "owned":
@@ -1236,6 +1254,12 @@ def handle(op: str, host: dict, args: dict):
         return any(o.get("tag") == "dns_out" for o in runtime["outbounds"]) and any(
             r.get("outboundTag") == "dns_out" and str(r.get("port")) == "53" for r in runtime["routing"]["rules"]
         )
+    if op == "preflight":
+        if os.geteuid() != 0:
+            raise RuntimeError("Требуются права root")
+        return {"ready": True}
+    if op == "registered_existing_node":
+        return registered_existing_node(args["master_ip"], args["slot"], args["db_id"])
     if op == "attach_existing_node":
         return attach_existing_node(host, master_ip=args["master_ip"])
     if op == "confirm_existing_node":

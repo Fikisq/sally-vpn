@@ -492,6 +492,16 @@ class StateDB:
             return None
         return normalize_plan(json.loads(row[0]))
 
+    def pending_removal(self):
+        """The latest checkpoint is superseded by a ready plan or a cleared DB."""
+        if not self.path.is_file():
+            return None
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT step, plan FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        if row and (row[0] == "uninstall" or row[0].startswith(("remove:", "cleanup:"))):
+            return row[0], normalize_plan(json.loads(row[1]))
+        return None
+
     def clear(self) -> None:
         if not self.path.is_file():
             return

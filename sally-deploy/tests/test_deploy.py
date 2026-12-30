@@ -559,3 +559,23 @@ def test_sync_sally_failover_respects_manual_disable_vs_auto_disable(tmp_path, m
     )
     deploy.sync_sally_failover_profile(plan)
     assert saved[-1]["enabled"] is True
+
+
+def test_uninstall_retry_skips_completed_nodes(tmp_path, monkeypatch):
+    state = model.StateDB(tmp_path / "deploy.sqlite")
+    monkeypatch.setattr(deploy, "STATE_DB", state)
+    plan = _plan(with_bot=False)
+    state.save_plan(plan)
+    done = []
+
+    def call(host, op, **args):
+        if op == "teardown":
+            done.append(host["id"])
+            if done == ["de", "fi"]:
+                raise RuntimeError("lost")
+
+    monkeypatch.setattr(deploy, "call", call)
+    with pytest.raises(RuntimeError, match="lost"):
+        deploy.uninstall(plan)
+    deploy.uninstall(state.load_plan())
+    assert done == ["de", "fi", "fi", "master"]
