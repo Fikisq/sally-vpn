@@ -40,7 +40,7 @@ def test_switch_preserves_identity(plan):
     assert "xhttpSettings" not in back["streamSettings"]
 
 
-def test_update_bot_panel_url_rolls_back(tmp_path, monkeypatch):
+def test_update_bot_panel_url_delegates_rollback_to_caller(tmp_path, monkeypatch):
     monkeypatch.setattr(guest, "BOT_DIR", tmp_path)
     env = tmp_path / ".env"
     old = "PANEL_URL=https://test/old/\nPANEL_TOKEN=keep\n"
@@ -55,6 +55,9 @@ def test_update_bot_panel_url_rolls_back(tmp_path, monkeypatch):
     monkeypatch.setattr(guest, "_wait_bot_ready", ready)
     with pytest.raises(RuntimeError, match="unready"):
         guest.update_bot_panel_url("https://test/new/", lab=False)
+    # Single restart attempt; caller (reset_path) owns rolling back master + bot in order
+    assert len([a for a in calls if "--no-deps" in a and a[-1] == "bot"]) == 1
+    guest.update_bot_panel_url("https://test/old/", lab=False)
     assert env.read_text() == old
     assert len([a for a in calls if "--no-deps" in a and a[-1] == "bot"]) == 2
 

@@ -938,22 +938,13 @@ def update_bot_panel_url(url: str, *, lab: bool):
     new, count = re.subn(r"^PANEL_URL=.*$", lambda _: "PANEL_URL=" + url, old, flags=re.MULTILINE)
     if count != 1:
         raise RuntimeError("Ожидалась одна переменная PANEL_URL")
+    save(env_file, new)
     cmd = compose_command()
-
-    def apply():
-        if lab:
-            run(*cmd, "-f", "compose.lab.yaml", "config", "-q", cwd=BOT_DIR)
-        else:
-            run(*cmd, "up", "-d", "--no-deps", "bot", cwd=BOT_DIR)
-            _wait_bot_ready(cmd)
-
-    if save(env_file, new):
-        try:
-            apply()
-        except Exception:
-            save(env_file, old)
-            apply()
-            raise
+    if lab:
+        run(*cmd, "-f", "compose.lab.yaml", "config", "-q", cwd=BOT_DIR)
+    else:
+        run(*cmd, "up", "-d", "--no-deps", "bot", cwd=BOT_DIR)
+        _wait_bot_ready(cmd)
 
 
 def service_status(host, *, lab, has_bot):
