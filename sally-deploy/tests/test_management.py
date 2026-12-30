@@ -252,3 +252,66 @@ def test_xray_waits_for_running(monkeypatch):
     monkeypatch.setattr(guest.time, "sleep", lambda s: None)
     guest.wait_xray()
     assert next(states, None) is None
+
+
+def test_install_creates_bot_token_before_nodes_and_refreshes_master_outbounds(tmp_path, monkeypatch):
+    monkeypatch.setattr(deploy, "STATE_DB", model.StateDB(tmp_path / "deploy.sqlite"))
+    plan = model.normalize_plan(
+        {
+            "version": 2,
+            "lab": False,
+            "master": model.make_master(ip="203.0.113.10", domain="master.example.com"),
+            "nodes": [
+                model.make_node(
+                    node_id="de",
+                    ip="198.51.100.11",
+                    domain="de.example.com",
+                    name="DE",
+                    ssh_key="/root/.ssh/id_ed25519",
+                )
+            ],
+            "extra_ips": [],
+            "bot": {"host": "master", "subscription_base": ""},
+            "artifacts": {"master_binary_sha256": "a" * 64},
+        },
+        lab=False,
+    )
+    events = []
+    monkeypatch.setattr(deploy, "ensure_artifacts", lambda p, include_master=True: {"master_binary_sha256": "a" * 64})
+    monkeypatch.setattr(deploy, "_push_stock_archive", lambda n, lab=False: None)
+    monkeypatch.setattr(deploy, "_register_node", lambda *a, **k: 1)
+    monkeypatch.setattr(deploy, "_wait_nodes_online", lambda ids: None)
+    monkeypatch.setattr(deploy, "_ensure_node_inbounds_on_master", lambda *a, **k: {})
+    monkeypatch.setattr(deploy, "_sync_master_cascades", lambda *a, **k: events.append("cascades"))
+    monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
+    monkeypatch.setattr(deploy, "package_bot_bundle", lambda root: b"tgz")
+    monkeypatch.setattr(guest, "create_bot_api_token", lambda: events.append("bot_token") or "tok-1")
+    monkeypatch.setattr(guest, "run", lambda *a, **k: events.append(("run", a)) or "")
+
+    @deploy.contextlib.contextmanager
+    def fake_conns(*a, **k):
+        yield
+
+    monkeypatch.setattr(deploy, "connections", fake_conns)
+
+    def fake_call(host, op, **args):
+        if op == "panel":
+            return {"web_base_path": "/main/", "node_sync_token": "sync"}
+        if op == "web":
+            return {"ca": ""}
+        if op == "configure_node_xray":
+            events.append("node_xray")
+            return {"public_key": "pub", "short_id": "aa", "xhttp_path": ""}
+        if op == "deploy_bot":
+            assert args["panel_token"] == "tok-1"
+            events.append("deploy_bot")
+        return {}
+
+    monkeypatch.setattr(deploy, "call", fake_call)
+    deploy.install(
+        plan,
+        passwords={"master": "pw1", "de": "pw2"},
+        bot_secrets={"bot_token": "1:tok", "owner_id": 42},
+    )
+    assert events.index("bot_token") < events.index("node_xray")
+    assert events.index("cascades") < events.index(("run", ("systemctl", "start", "sally-export-outbounds.service")))

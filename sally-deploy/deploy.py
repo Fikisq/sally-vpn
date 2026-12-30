@@ -627,7 +627,13 @@ def sync_sally_failover_profile(plan: dict) -> dict | None:
     return saved
 
 
-def _deploy_bot_if_enabled(plan: dict, *, bot_secrets: dict | None, web_base_path: str) -> None:
+def _deploy_bot_if_enabled(
+    plan: dict,
+    *,
+    bot_secrets: dict | None,
+    web_base_path: str,
+    panel_token: str = "",
+) -> None:
     bot_cfg = plan.get("bot") or {}
     bot_host_id = bot_cfg.get("host")
     if not bot_host_id:
@@ -656,7 +662,7 @@ def _deploy_bot_if_enabled(plan: dict, *, bot_secrets: dict | None, web_base_pat
     if not lab:
         if not bot_secrets:
             raise ValueError("Для боевого запуска бота требуются BOT_TOKEN и OWNER_ID")
-        args["panel_token"] = guest.create_bot_api_token()
+        args["panel_token"] = panel_token or guest.create_bot_api_token()
         args["bot_token"] = bot_secrets["bot_token"]
         args["owner_id"] = int(bot_secrets["owner_id"])
     call(target, "deploy_bot", **args)
@@ -700,9 +706,15 @@ def install(
         call(master, "configure_master_subscriptions", plan=plan, profile=profile, lab=lab)
 
         STATE_DB.record_step(run_id, "nodes_xray_and_bot")
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        bot_panel_token = guest.create_bot_api_token() if (bot_host_id and not lab) else ""
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
             bot = pool.submit(
-                _deploy_bot_if_enabled, plan, bot_secrets=bot_secrets, web_base_path=panels["master"]["web_base_path"],
+                _deploy_bot_if_enabled,
+                plan,
+                bot_secrets=bot_secrets,
+                web_base_path=panels["master"]["web_base_path"],
+                panel_token=bot_panel_token,
             )
             node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
             node_db_ids = {
@@ -718,6 +730,10 @@ def install(
             sync_sally_failover_profile(plan)
 
             bot.result()
+            if bot_host_id == "master" and not lab:
+                guest.run("systemctl", "start", "sally-export-outbounds.service", check=False)
+        finally:
+            pool.shutdown(wait=False)
 
         parallel(all_hosts, lambda h: call(h, "complete", lab=lab))
         STATE_DB.save_plan(plan, step="ready")
