@@ -362,6 +362,8 @@ def _register_node(node: dict, sync_token: str, *, lab: bool, path: str = "/") -
     if existing is None:
         created = guest.api("nodes/add", payload)
         return int(created["id"])
+    # An update pushes the master configuration, so repair mirrors first on retry.
+    _restore_assignments(node, existing["id"], lab=lab)
     guest.api(f"nodes/update/{existing['id']}", payload)
     return int(existing["id"])
 
@@ -701,6 +703,7 @@ def _register_existing(node, master_ip, lab, info):
 
 def _confirm_existing(node, master_ip, lab, db_id, info):
     probe_node(db_id)
+    _restore_assignments(node, db_id, lab=lab)
     call(node, "confirm_existing_node", master_ip=master_ip, lab=lab, slot=info["slot"])
 
 
@@ -766,6 +769,7 @@ def install(
                 _wait_nodes_online(node_db_ids)
                 for n in managed_nodes:
                     _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
+                    _restore_assignments(n, node_db_ids[n["id"]], lab=lab)
                 for n in existing_nodes:
                     _confirm_existing(n, master["ip"], lab, node_db_ids[n["id"]], attached[n["id"]])
 
@@ -830,6 +834,7 @@ def add_node(
         node_db_id = _register_node(added, panel_res["node_sync_token"], lab=lab, path=panel_res.get("web_base_path", "/"))
         _wait_nodes_online({added["id"]: node_db_id})
         _ensure_node_inbounds_on_master(added, node_db_id)
+        _restore_assignments(added, node_db_id, lab=lab)
 
         if added.get("cascade_domain"):
             call(master, "web", plan=updated, lab=lab)
@@ -867,6 +872,45 @@ def _snapshot_assignments(node_id):
                 "fingerprint": guest.client_fingerprint(client, ib["protocol"]),
             })
     return links
+
+
+def _restore_assignments(node, db_id, *, lab):
+    saved = STATE_DB.assignments(node)
+    if not saved:
+        return
+
+    def key(row):
+        return row["tag"], row["protocol"], row["port"]
+
+    live = call(node, "live_assignments", lab=lab)
+    valid = {(key(r), r["email"], r["fingerprint"]) for r in live if r["fingerprint"]}
+    candidates = [r for r in saved if r["enabled"] and (key(r), r["email"], r["fingerprint"]) in valid]
+    if not candidates:
+        return
+    for _ in range(30):
+        mirrors = {}
+        for ib in guest.api("inbounds/list") or []:
+            if ib.get("nodeId") == db_id:
+                identity = key(_binding_key(ib))
+                if identity in mirrors:
+                    raise RuntimeError("Неоднозначный инбаунд после синхронизации")
+                mirrors[identity] = ib
+        if all(key(r) in mirrors for r in candidates):
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("Мастер ещё не импортировал нужный инбаунд. Повторите подключение.")
+
+    for row in candidates:
+        mirror = mirrors[key(row)]
+        if not mirror.get("enable", True):
+            continue
+        record = guest.get_client(row["email"])
+        client = record["client"]
+        if (client["id"] == row["client_id"] and client["email"] == row["email"]
+                and client["enable"] and mirror["id"] not in record["inboundIds"]
+                and guest.client_fingerprint(client, row["protocol"]) == row["fingerprint"]):
+            guest.attach_client(row["email"], mirror["id"])
 
 
 def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:

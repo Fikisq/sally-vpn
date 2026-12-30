@@ -492,6 +492,8 @@ class StateDB:
         payload = json.dumps(normalized, ensure_ascii=False)
         ts = datetime.datetime.now(datetime.UTC).isoformat()
         with closing(self._connect()) as conn:
+            if step == "ready":
+                conn.executemany("DELETE FROM assignments WHERE node_id=?", [(n["id"],) for n in normalized["nodes"]])
             if snapshot is not None:
                 node, links = snapshot
                 _assert_no_secrets(links)

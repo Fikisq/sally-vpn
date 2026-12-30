@@ -1241,3 +1241,50 @@ def test_detach_retry_preserves_first_snapshot(plan, monkeypatch):
         deploy.remove_node(plan, node["id"])
     deploy.remove_node(plan, node["id"])
     assert deploy.STATE_DB.assignments(node)[0]["client_id"] == 32
+
+
+@pytest.mark.parametrize("case", ["ok", "revoked", "disabled", "changed", "recreated", "wrong_node", "wrong_tag"])
+def test_restore_only_confirmed_assignments(plan, monkeypatch, case):
+    node = plan["nodes"][0]
+    client = {"email": "one+two", "id": 5, "uuid": "test-key", "enable": True}
+    link = {"tag": "in-443-tcp", "port": 443, "protocol": "vless", "email": client["email"],
+            "fingerprint": guest.client_fingerprint(client, "vless"), "client_id": 5,
+            "enabled": True, "inbound_id": 11}
+    db = deploy.STATE_DB
+    db.save_plan(plan, step="remove:germany:0", snapshot=(node, [link]))
+    current = {"client": client, "inboundIds": []}
+    if case == "disabled":
+        client["enable"] = False
+    if case == "changed":
+        client["uuid"] = "replacement"
+    if case == "recreated":
+        client["id"] = 6
+    if case == "wrong_node":
+        node = {**node, "ip": "192.168.128.20"}
+    mirrors = [{"id": 88, "nodeId": 7, "port": 443, "protocol": "vless",
+                "tag": "other" if case == "wrong_tag" else "n7-in-443-tcp"}]
+    attached = []
+
+    def api(ep, payload=None):
+        if ep == "inbounds/list":
+            return mirrors
+        if ep == "clients/get?email=one%2Btwo":
+            return current
+        assert ep == "clients/one%2Btwo/attach"
+        attached.append(payload)
+        current["inboundIds"] = payload["inboundIds"]
+        return {}
+
+    monkeypatch.setattr(guest, "api", api)
+    monkeypatch.setattr(deploy, "call", lambda *a, **k: [] if case == "revoked" else [link])
+    monkeypatch.setattr(deploy.time, "sleep", lambda delay: None)
+    if case == "wrong_tag":
+        with pytest.raises(RuntimeError, match="инбаунд"):
+            deploy._restore_assignments(node, 7, lab=True)
+        assert not attached
+        return
+    for _ in range(2):
+        deploy._restore_assignments(node, 7, lab=True)
+    assert attached == ([{"inboundIds": [88]}] if case == "ok" else [])
+    db.save_plan(plan)
+    assert db.assignments(plan["nodes"][0]) == []

@@ -667,6 +667,30 @@ def get_client(email):
     return api("clients/get?" + urllib.parse.urlencode({"email": email}))
 
 
+def live_assignments():
+    """Read local memberships without requiring an admin token on external nodes."""
+    uri = f"file:{(ETC_XUI / 'x-ui.db').as_posix()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("""
+            SELECT i.tag, i.protocol, i.port, c.email, c.uuid, c.auth, c.password
+            FROM client_inbounds ci JOIN clients c ON c.id=ci.client_id
+            JOIN inbounds i ON i.id=ci.inbound_id
+            WHERE i.node_id IS NULL AND i.enable=1 AND c.enable=1
+        """)
+        return [
+            {"tag": r["tag"], "port": r["port"], "protocol": r["protocol"], "email": r["email"],
+             "fingerprint": client_fingerprint(dict(r), r["protocol"])}
+            for r in rows
+        ]
+
+
+def attach_client(email, inbound_id):
+    api(f"clients/{urllib.parse.quote(email, safe='')}/attach", {"inboundIds": [inbound_id]})
+    if inbound_id not in get_client(email)["inboundIds"]:
+        raise RuntimeError(f"3x-ui не подтвердила привязку к инбаунду {inbound_id}")
+
+
 def add_cascade_client(node: dict, *, client_uuid: str, email: str) -> dict:
     existing = api("inbounds/list") or []
     vless_ib = next(
@@ -1270,6 +1294,8 @@ def handle(op: str, host: dict, args: dict):
         return {"ready": True}
     if op == "registered_existing_node":
         return registered_existing_node(args["master_ip"], args["slot"], args["db_id"])
+    if op == "live_assignments":
+        return live_assignments()
     if op == "attach_existing_node":
         return attach_existing_node(host, master_ip=args["master_ip"])
     if op == "confirm_existing_node":
