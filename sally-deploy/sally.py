@@ -321,8 +321,9 @@ def add_interactive(plan):
 
 
 def current_credentials(host):
+    old_login = ask(f"Текущий логин {host['id']}", host["login"])
     old = ask_password(f"Текущий пароль {host['id']}")
-    return old, getpass.getpass("  Код 2FA (Enter, если отключена): ").strip()
+    return old_login, old, getpass.getpass("  Код 2FA (Enter, если отключена): ").strip()
 
 
 def run_manage_menu(plan: dict) -> None:
@@ -365,7 +366,7 @@ def run_manage_menu(plan: dict) -> None:
             host = hosts[0]
             if choice == "2":
                 login = ask("Новый логин (Enter — оставить)")
-                pw = getpass.getpass("  Новый пароль (Enter — оставить): ")
+                pw = getpass.getpass("  Новый пароль (Enter — оставить): ").strip()
                 if pw and pw != ask_password("Повторите пароль"):
                     print("  Пароли не совпали.")
                 elif pw or login:

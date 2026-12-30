@@ -865,12 +865,17 @@ def update_panel_credentials(plan, hosts, login, password, current):
     for host in hosts:
         candidate = copy.deepcopy(plan)
         target = next(h for h in [candidate["master"], *candidate["nodes"]] if h["id"] == host["id"])
-        target["login"] = login or host["login"]
-        model.normalize_plan(candidate)
         with connections([host], lab=lab):
-            old, otp = current(host)
+            creds = current(host)
+            if len(creds) == 3:
+                old_login, old, otp = creds
+            else:
+                old_login = host["login"]
+                old, otp = creds
+            target["login"] = login or old_login
+            model.normalize_plan(candidate)
             call(host, "credentials", lab=lab, form={
-                "oldUsername": host["login"], "oldPassword": old, "twoFactorCode": otp,
+                "oldUsername": old_login, "oldPassword": old, "twoFactorCode": otp,
                 "newUsername": target["login"], "newPassword": password or old,
             })
         host["login"] = target["login"]

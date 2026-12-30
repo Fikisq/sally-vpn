@@ -401,3 +401,45 @@ def test_check_bot_panel_access_probes_authenticated_api_from_container(monkeypa
     assert args[:6] == ("docker", "compose", "exec", "-T", "bot", "python")
     assert "PANEL_URL" in args[7] and "PANEL_TOKEN" in args[7] and "inbounds/list" in args[7]
     assert kwargs["cwd"] == tmp_path
+
+
+def test_update_panel_credentials_accepts_actual_login_for_desync_recovery(plan, monkeypatch):
+    seen = []
+
+    def fake_call(host, op, **args):
+        seen.append(args["form"])
+        return True
+
+    monkeypatch.setattr(deploy, "call", fake_call)
+    deploy.update_panel_credentials(
+        plan,
+        [plan["master"]],
+        "",
+        "newpass",
+        lambda h: ("actual_panel_login", "oldpass", "123456"),
+    )
+    assert seen == [
+        {
+            "oldUsername": "actual_panel_login",
+            "oldPassword": "oldpass",
+            "twoFactorCode": "123456",
+            "newUsername": "actual_panel_login",
+            "newPassword": "newpass",
+        }
+    ]
+    assert deploy.STATE_DB.load_plan()["master"]["login"] == "actual_panel_login"
+
+
+def test_menu_choice_2_strips_new_password(plan, monkeypatch):
+    answers = iter(["2", "1", "", "0"])
+    passwords = iter(["  secret123  ", "secret123"])
+    monkeypatch.setattr("builtins.input", lambda label: next(answers))
+    monkeypatch.setattr(sally.getpass, "getpass", lambda prompt="": next(passwords))
+    called = []
+    monkeypatch.setattr(
+        deploy,
+        "update_panel_credentials",
+        lambda p, hosts, login, pw, cur: called.append((login, pw)),
+    )
+    sally.run_manage_menu(copy.deepcopy(plan))
+    assert called == [("", "secret123")]
