@@ -1026,18 +1026,10 @@ def uninstall(plan: dict, *, force_local: bool = False) -> None:
     lab, master = plan["lab"], plan["master"]
     managed, external = model.split_nodes(plan["nodes"])
     if force_local:
-        STATE_DB.save_plan(plan, step="uninstall")
+        # A retry after interruption must never escalate to remote teardown.
         for host in external + managed:
-            try:
-                with connections([host], lab=lab):
-                    if model.is_existing_node(host):
-                        _detach_existing(host, master["ip"], lab)
-                    else:
-                        call(host, "teardown", lab=lab)
-            except (RuntimeError, OSError) as exc:
-                print(f"  Пропущена недоступная нода {host['id']}: {exc}", flush=True)
             plan = model.remove_node_from_plan(plan, host["id"])
-            STATE_DB.save_plan(plan, step="uninstall")
+        STATE_DB.save_plan(plan, step="uninstall")
         call(master, "teardown", lab=lab)
         STATE_DB.clear()
         return

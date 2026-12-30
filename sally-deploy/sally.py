@@ -403,6 +403,12 @@ def current_credentials(host):
     return old_login, old, getpass.getpass("  Код 2FA (Enter, если отключена): ").strip()
 
 
+LOCAL_UNINSTALL = (
+    "Удалить только мастер и локальный план без SSH? На оставшихся нодах "
+    "службы, токены и правила UFW придётся удалить вручную."
+)
+
+
 def run_manage_menu(plan: dict) -> None:
     while True:
         checkpoint = deploy.STATE_DB.pending_removal()
@@ -415,6 +421,7 @@ def run_manage_menu(plan: dict) -> None:
                 return
             force_local = action == "2"
             if force_local and not ask_yes(
+                LOCAL_UNINSTALL if step == "uninstall" else
                 "Токены sally-node-sync-* и правило UFW на недоступной ноде останутся — удалите их вручную, если сервер жив. Продолжить?",
                 default=False,
             ):
@@ -458,7 +465,7 @@ def run_manage_menu(plan: dict) -> None:
                         deploy.uninstall(plan)
                     except (ValueError, RuntimeError, OSError) as exc:
                         print(f"  Ошибка · {exc}")
-                        if not ask_yes("Завершить удаление локально на мастере, пропустив недоступные ноды?", default=False):
+                        if not ask_yes(LOCAL_UNINSTALL, default=False):
                             continue
                         deploy.uninstall(plan, force_local=True)
                     shortcut(plan["lab"], remove=True)

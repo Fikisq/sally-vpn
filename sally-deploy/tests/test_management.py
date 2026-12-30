@@ -1389,30 +1389,27 @@ def test_remove_node_force_local_unblocks_dead_existing_node_and_stuck_checkpoin
     assert deploy.STATE_DB.pending_removal() is None
 
 
-def test_uninstall_force_local_skips_unreachable_nodes_and_tears_down_master(plan, monkeypatch):
-    ext = model.make_node(
-        node_id="dead_ext",
-        ip="192.168.128.45",
-        domain="dead2.sally.test",
-        name="192.168.128.45",
-        ssh_key="/root/.ssh/sally_lab",
-        mode="existing",
-    )
-    plan_ext = model.add_node_to_plan(plan, ext)
-    deploy.STATE_DB.save_plan(plan_ext)
-    torn_down = []
+@pytest.mark.parametrize("resume", [False, True])
+def test_uninstall_force_local_never_contacts_peers(plan, monkeypatch, resume):
+    ext = model.make_node(node_id="ext", ip="192.168.128.45", domain="ext.sally.test",
+                          name="External", ssh_key="/key", mode="existing")
+    plan = model.add_node_to_plan(plan, ext)
+    if resume:
+        deploy.STATE_DB.save_plan(plan, step="uninstall")
+    calls = []
 
-    @deploy.contextlib.contextmanager
-    def fake_conns(nodes, **k):
-        if any(n["id"] == "dead_ext" for n in nodes):
-            raise RuntimeError("SSH unreachable")
-        yield
+    def teardown(h, op, **kwargs):
+        calls.append((h["id"], op))
+        if len(calls) == 1:
+            raise RuntimeError("interrupted")
 
-    monkeypatch.setattr(deploy, "connections", fake_conns)
-    monkeypatch.setattr(deploy, "call", lambda h, op, **k: torn_down.append((h["id"], op)))
-
-    deploy.uninstall(plan_ext, force_local=True)
-    assert ("master", "teardown") in torn_down
+    monkeypatch.setattr(deploy, "connections", lambda *a, **k: pytest.fail("SSH attempted"))
+    monkeypatch.setattr(deploy, "call", teardown)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        deploy.uninstall(plan, force_local=True)
+    assert deploy.STATE_DB.pending_removal()[1]["nodes"] == []
+    deploy.uninstall(plan, force_local=True)
+    assert calls == [("master", "teardown")] * 2
     assert deploy.STATE_DB.load_plan() is None
 
 
