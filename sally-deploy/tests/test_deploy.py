@@ -408,7 +408,7 @@ def test_ensure_node_inbounds_raises_if_sync_fails(monkeypatch):
     monkeypatch.setattr(deploy.time, "sleep", lambda _: None)
     node = _plan(lab=False)["nodes"][0]
     with pytest.raises(RuntimeError, match="инбаунд"):
-        deploy._ensure_node_inbounds_on_master(node, 1, {})
+        deploy._ensure_node_inbounds_on_master(node, 1)
 
 
 def test_remove_node_detach_does_not_open_ssh_to_dead_target(tmp_path, monkeypatch):

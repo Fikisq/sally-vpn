@@ -408,7 +408,7 @@ def _ensure_host(inbound_id: int, remark: str, domain: str, port: int, sni: str)
     return int(found["id"]) if found else 0
 
 
-def _ensure_node_inbounds_on_master(node: dict, node_db_id: int, node_xray: dict) -> dict:
+def _ensure_node_inbounds_on_master(node: dict, node_db_id: int) -> dict:
     """Wait for master to import node's local inbounds (via nodes/probe) and register direct Hosts."""
     vless_ib = None
     hy2_ib = None
@@ -723,7 +723,7 @@ def install(
             }
             _wait_nodes_online(node_db_ids)
             for n in nodes:
-                _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]], node_xray[n["id"]])
+                _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]])
 
             STATE_DB.record_step(run_id, "cascades_and_failover")
             _sync_master_cascades(plan, node_xray)
@@ -770,7 +770,7 @@ def add_node(
         node_xray = call(added, "configure_node_xray", lab=lab)
         node_db_id = _register_node(added, panel_res["node_sync_token"], lab=lab, path=panel_res.get("web_base_path", "/"))
         _wait_nodes_online({added["id"]: node_db_id})
-        _ensure_node_inbounds_on_master(added, node_db_id, node_xray)
+        _ensure_node_inbounds_on_master(added, node_db_id)
 
         if added.get("cascade_domain"):
             call(master, "web", plan=updated, lab=lab)

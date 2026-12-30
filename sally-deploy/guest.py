@@ -480,7 +480,7 @@ def update_caddy_routes(host: dict, *, plan: dict | None = None, lab: bool = Fal
             web_base_path=web_base,
         )
     else:
-        caddy_cfg = templates.render_node_caddyfile(host, lab=lab, web_base_path=web_base)
+        caddy_cfg = templates.render_node_caddyfile(host, lab=lab)
     replace_config(
         "caddy",
         "/etc/caddy/Caddyfile",

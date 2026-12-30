@@ -525,7 +525,7 @@ def render_master_caddyfile(
     return "".join(parts)
 
 
-def render_node_caddyfile(node: dict, *, lab: bool, web_base_path: str = "/") -> str:
+def render_node_caddyfile(node: dict, *, lab: bool) -> str:
     domain = node["domain"]
     caddy_port = node["ports"]["caddy"]
     panel_port = node["ports"]["panel"]
