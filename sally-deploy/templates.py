@@ -264,19 +264,11 @@ def build_cascade_outbound(
         "tag": f"cascade-{node['id']}",
         "protocol": "vless",
         "settings": {
-            "vnext": [
-                {
-                    "address": node["ip"],
-                    "port": node["ports"]["vless"],
-                    "users": [
-                        {
-                            "id": client_uuid,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision" if node["transport"] == "tcp" else "",
-                        }
-                    ],
-                }
-            ]
+            "address": node["ip"],
+            "port": node["ports"]["vless"],
+            "id": client_uuid,
+            "encryption": "none",
+            "flow": "xtls-rprx-vision" if node["transport"] == "tcp" else "",
         },
         "streamSettings": stream,
     }

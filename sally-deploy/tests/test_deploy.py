@@ -2,6 +2,7 @@
 
 import hashlib
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -59,11 +60,20 @@ def _plan(lab=False, with_bot=True, single_node=False):
     )
 
 
-def test_install_executes_in_strict_order(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_bot", [False, True])
+def test_install_executes_in_strict_order(tmp_path, monkeypatch, fail_bot):
     events = []
+    phases = {op: threading.Barrier(3, timeout=3) for op in ("packages", "system", "panel", "web")}
+    overlap = threading.Barrier(3, timeout=3)
 
     def fake_call(host, op, **args):
         events.append((host["id"], op))
+        if op in phases:
+            phases[op].wait()
+        if op in ("deploy_bot", "configure_node_xray"):
+            overlap.wait()
+        if op == "deploy_bot" and fail_bot:
+            raise RuntimeError("compose failed")
         if op == "inspect":
             return {"owned": False, "ready": False, "conflicts": [], "free_mb": 9000}
         if op == "panel":
@@ -102,8 +112,10 @@ def test_install_executes_in_strict_order(tmp_path, monkeypatch):
             return []
         if endpoint == "hosts/add":
             return {"id": 300 + len(api_calls)}
-        if endpoint == "setting/all":
-            return {"xrayTemplateConfig": "{}"}
+        if endpoint == "server/status":
+            return {"xray": {"state": "running"}}
+        if endpoint == "xray/":
+            return {"xraySetting": "{}", "xray": {"state": "running"}}
         if endpoint == "sub-balancers/sally/data":
             return {"profiles": [], "hosts": []}
         return {}
@@ -122,6 +134,12 @@ def test_install_executes_in_strict_order(tmp_path, monkeypatch):
     (tmp_path / "state").mkdir(parents=True)
 
     plan = _plan(lab=False, with_bot=True)
+    if fail_bot:
+        with pytest.raises(RuntimeError, match="compose failed"):
+            deploy.install(plan, passwords={}, bot_secrets={"bot_token": "999:tok", "owner_id": 42})
+        assert state_db.load_plan() is None
+        assert not any(op == "complete" for _, op in events)
+        return
     deploy.install(
         plan,
         passwords={"master": "pw", "de": "pw", "fi": "pw"},
@@ -130,7 +148,7 @@ def test_install_executes_in_strict_order(tmp_path, monkeypatch):
 
     ops = [op for _, op in events]
     assert ops.index("packages") < ops.index("system") < ops.index("panel") < ops.index("web")
-    assert ops.index("configure_node_xray") < ops.index("add_cascade_client") < ops.index("deploy_bot")
+    assert ops.index("configure_node_xray") < ops.index("add_cascade_client") < ops.index("complete")
     assert state_db.load_plan()["master"]["domain"] == "master.example.com"
 
 
@@ -245,14 +263,16 @@ def test_add_node_updates_peer_ufw_and_cascade(tmp_path, monkeypatch):
             return []
         if ep == "inbounds/list":
             return [{"id": 77, "nodeId": 99, "port": 443, "protocol": "vless"}]
-        if ep == "setting/all":
+        if ep == "server/status":
+            return {"xray": {"state": "running"}}
+        if ep == "xray/":
             return {
-                "xrayTemplateConfig": (
+                "xraySetting": (
                     '{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"cascade-de","protocol":"vless"}],'
                     '"routing":{"rules":[{"outboundTag":"cascade-de","inboundTag":["in-14443-tcp"]}]}}'
                 )
             }
-        if ep == "setting/update":
+        if ep == "xray/update":
             updated_settings.append(data)
             return {}
         return {"id": 99, "tag": "in-14445-tcp"}
@@ -278,8 +298,8 @@ def test_add_node_updates_peer_ufw_and_cascade(tmp_path, monkeypatch):
     assert set(ufw_updates) == {"master", "de", "fi"}
     assert any(hid == "master" and op == "web" for hid, op, _ in events)
     assert updated_settings
-    assert "cascade-de" in updated_settings[-1]["xrayTemplateConfig"]
-    assert "cascade-nl" in updated_settings[-1]["xrayTemplateConfig"]
+    assert "cascade-de" in updated_settings[-1]["xraySetting"]
+    assert "cascade-nl" in updated_settings[-1]["xraySetting"]
 
 
 def test_remove_node_detach_vs_wipe(tmp_path, monkeypatch):
@@ -301,7 +321,7 @@ def test_remove_node_detach_vs_wipe(tmp_path, monkeypatch):
             ]
         if ep == "hosts/raw":
             return []
-        return {"xrayTemplateConfig": "{}"}
+        return {"xraySetting": "{}", "xray": {"state": "running"}}
 
     state_db = model.StateDB(tmp_path / "deploy.sqlite")
     plan = _plan(lab=False, with_bot=False)
@@ -411,7 +431,7 @@ def test_remove_node_detach_does_not_open_ssh_to_dead_target(tmp_path, monkeypat
     monkeypatch.setattr(deploy, "connections", FakeConn)
     monkeypatch.setattr(deploy, "call", lambda h, op, **kw: {})
     monkeypatch.setattr(deploy, "sync_sally_failover_profile", lambda p: None)
-    monkeypatch.setattr(guest, "api", lambda ep, data=None, method=None: [] if ep in ("nodes/list", "inbounds/list", "hosts/raw") else {"xrayTemplateConfig": "{}"})
+    monkeypatch.setattr(guest, "api", lambda ep, data=None, method=None: [] if ep in ("nodes/list", "inbounds/list", "hosts/raw") else {"xraySetting": "{}", "xray": {"state": "running"}})
 
     deploy.remove_node(plan, "de", wipe_host=False)
     assert "de" not in connected_ids

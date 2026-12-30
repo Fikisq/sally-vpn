@@ -154,10 +154,12 @@ def test_configure_node_xray_creates_local_inbound_and_dns_out(tmp_path, monkeyp
 
     def fake_api(endpoint, data=None):
         api_calls.append((endpoint, data))
-        if endpoint == "setting/all":
+        if endpoint == "server/status":
+            return {"xray": {"state": "running"}}
+        if endpoint == "xray/":
             assert data == {}
             return {
-                "xrayTemplateConfig": json.dumps(
+                "xraySetting": json.dumps(
                     {
                         "routing": {"domainStrategy": "AsIs", "rules": []},
                         "outbounds": [{"tag": "direct", "protocol": "freedom"}],
@@ -182,9 +184,9 @@ def test_configure_node_xray_creates_local_inbound_and_dns_out(tmp_path, monkeyp
     node = _node(transport="xhttp", hy2=True)
     result = guest.configure_node_xray(node, lab=False)
 
-    setting_updates = [d for ep, d in api_calls if ep == "setting/update"]
+    setting_updates = [d for ep, d in api_calls if ep == "xray/update"]
     assert len(setting_updates) == 1
-    tpl = json.loads(setting_updates[0]["xrayTemplateConfig"])
+    tpl = json.loads(setting_updates[0]["xraySetting"])
     assert any(r.get("outboundTag") == "dns_out" and r.get("port") == "53" for r in tpl["routing"]["rules"])
 
     added = [d for ep, d in api_calls if ep == "inbounds/add"]
@@ -270,8 +272,10 @@ def test_configure_node_xray_restarts_xray_service(monkeypatch):
 
     def fake_api(endpoint, data=None, method=None):
         api_calls.append(endpoint)
-        if endpoint == "setting/all":
-            return {"xrayTemplateConfig": "{}"}
+        if endpoint == "server/status":
+            return {"xray": {"state": "running"}}
+        if endpoint == "xray/":
+            return {"xraySetting": "{}", "xray": {"state": "running"}}
         if endpoint == "inbounds/list":
             return [{"id": 1, "protocol": "vless", "port": 443, "streamSettings": {"realitySettings": {"shortIds": ["aa"], "settings": {"publicKey": "pk"}}}}]
         return {}

@@ -1,4 +1,4 @@
-"""Unit tests for the simplified interactive wizard and 3-action management menu."""
+"""Unit tests for the simplified interactive wizard and interactive management menu."""
 
 import sys
 from pathlib import Path
@@ -140,7 +140,7 @@ def test_fresh_wizard_prompts_subscription_base_when_subs_disabled(monkeypatch):
     assert plan["bot"]["subscription_base"] == "https://ext.example.com/sub/"
 
 
-def test_existing_plan_shows_strictly_three_menu_items(monkeypatch, capsys):
+def test_existing_plan_shows_eight_menu_items(monkeypatch, capsys):
     plan = model.normalize_plan(
         {
             "version": 2,
@@ -164,13 +164,14 @@ def test_existing_plan_shows_strictly_three_menu_items(monkeypatch, capsys):
     _feed(monkeypatch, ["0"])  # exit menu immediately
     sally.run_manage_menu(plan)
     out = capsys.readouterr().out
-    assert "1." in out and "Добавить ноду" in out
-    assert "2." in out and "Удалить одну ноду" in out
-    assert "3." in out and "Удалить всю инфраструктуру" in out
-    assert "4." not in out
+    assert "5. Добавить ноду" in out
+    assert "6. Удалить одну ноду" in out
+    assert "8. Удалить всю инфраструктуру" in out
+    assert all(f"{i}." in out for i in range(1, 9))
 
 
-def test_remove_bot_node_requires_extra_confirmation_and_uninstall_requires_delete(monkeypatch, capsys):
+def test_remove_bot_node_requires_extra_confirmation_and_uninstall_requires_delete(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(sally, "SHORTCUT", tmp_path / "sally")
     plan = model.normalize_plan(
         {
             "version": 2,
@@ -196,19 +197,19 @@ def test_remove_bot_node_requires_extra_confirmation_and_uninstall_requires_dele
     monkeypatch.setattr(deploy, "remove_node", lambda p, nid, wipe_host=False: removed.append((nid, wipe_host)) or p)
     monkeypatch.setattr(deploy, "uninstall", lambda p: uninstalled.append(True))
 
-    # Choose 2 (remove node) -> select 1 (de, which hosts bot) -> decline bot warning -> cancelled
-    _feed(monkeypatch, ["2", "1", "n"])
+    # Choose 6 (remove node) -> select 1 (de, which hosts bot) -> decline bot warning -> cancelled
+    _feed(monkeypatch, ["6", "1", "n", "0"])
     sally.run_manage_menu(plan)
     assert removed == []
     assert "бот" in capsys.readouterr().out.lower()
 
-    # Choose 3 (uninstall) -> wrong word -> cancelled
-    _feed(monkeypatch, ["3", "yes"])
+    # Choose 8 (uninstall) -> wrong word -> cancelled
+    _feed(monkeypatch, ["8", "yes", "0"])
     sally.run_manage_menu(plan)
     assert uninstalled == []
 
-    # Choose 3 (uninstall) -> exact DELETE -> runs uninstall
-    _feed(monkeypatch, ["3", "DELETE"])
+    # Choose 8 (uninstall) -> exact DELETE -> runs uninstall
+    _feed(monkeypatch, ["8", "DELETE"])
     sally.run_manage_menu(plan)
     assert uninstalled == [True]
     assert guest is not None

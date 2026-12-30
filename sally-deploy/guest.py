@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -94,11 +95,14 @@ def api(endpoint: str, data=None, *, method: str | None = None):
     base = _web_base_path()
     url = f"http://127.0.0.1:{templates.INTERNAL_PANEL_PORT}{base}panel/api/{endpoint.lstrip('/')}"
     payload = json.dumps(data).encode("utf-8") if data is not None else None
+    form = endpoint == "xray/update"
+    if form:
+        payload = urllib.parse.urlencode(data).encode()
     req = urllib.request.Request(
         url,
         data=payload,
         method=method or ("POST" if payload is not None else "GET"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
+        headers={"Content-Type": "application/x-www-form-urlencoded" if form else "application/json", "Authorization": "Bearer " + token},
     )
     with urllib.request.urlopen(req, timeout=35) as r:
         result = json.load(r)
@@ -507,6 +511,17 @@ def web(host: dict, *, plan: dict | None = None, lab: bool = False) -> dict:
 
     # Verify panel HTTPS is answering (also triggers Caddy on-demand/initial cert readiness).
     panel_url = f"https://{host['domain']}:{host['ports']['panel']}{web_base}"
+    wait_https(panel_url, lab=lab)
+
+    if not is_master and host.get("hy2"):
+        _install_hy2_cert_sync(host["domain"], lab=lab)
+
+    return {"ca": CA_LOCAL.read_text(encoding="utf-8") if lab and CA_LOCAL.is_file() else ""}
+
+
+def wait_https(panel_url: str, *, lab: bool) -> None:
+    started = time.monotonic()
+    can_restart = not lab and not (STATE / "complete").exists()
     ctx = None
     attempts = 30 if lab else 60
     for _ in range(attempts):
@@ -523,15 +538,18 @@ def web(host: dict, *, plan: dict | None = None, lab: bool = False) -> dict:
             if exc.code < 500:
                 raise RuntimeError(f"Панель вернула HTTP {exc.code}: {panel_url}") from exc
             time.sleep(1)
+        except (ssl.SSLError, urllib.error.URLError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if (can_restart and isinstance(reason, ssl.SSLError)
+                    and not isinstance(reason, ssl.SSLCertVerificationError)
+                    and time.monotonic() - started >= 20):
+                can_restart = False
+                run("systemctl", "restart", "caddy")
+            time.sleep(1)
         except OSError:
             time.sleep(1)
     else:
         raise RuntimeError("Не прошла проверка HTTPS панели: " + panel_url)
-
-    if not is_master and host.get("hy2"):
-        _install_hy2_cert_sync(host["domain"], lab=lab)
-
-    return {"ca": CA_LOCAL.read_text(encoding="utf-8") if lab and CA_LOCAL.is_file() else ""}
 
 
 def _generate_x25519() -> tuple[str, str]:
@@ -543,17 +561,32 @@ def _generate_x25519() -> tuple[str, str]:
     return priv[1], pub[1]
 
 
+def read_xray():
+    response = api("xray/", {})
+    obj = json.loads(response) if isinstance(response, str) else response
+    template = obj["xraySetting"]
+    return (json.loads(template) if isinstance(template, str) else template), obj.get("outboundTestUrl", "")
+
+
+def wait_xray():
+    for _ in range(15):
+        if api("server/status")["xray"]["state"] == "running":
+            return
+        time.sleep(1)
+    raise RuntimeError("Xray не запустился")
+
+
+def write_xray(template, test_url):
+    api("xray/update", {"xraySetting": json.dumps(template, ensure_ascii=False), "outboundTestUrl": test_url})
+    api("server/restartXrayService", {})
+    wait_xray()
+
+
 def configure_node_xray(node: dict, *, lab: bool = False) -> dict:
     """Configure DoH/DoT + dns_out and local REALITY (+ optional HY2) inbounds on a foreign node."""
     check_host(node, lab=lab)
-    settings = api("setting/all", {}) or {}
-    raw_tpl = settings.get("xrayTemplateConfig") or "{}"
-    tpl = json.loads(raw_tpl) if isinstance(raw_tpl, str) else raw_tpl
-    merged = templates.merge_node_xray_dns(tpl)
-    updated_settings = dict(settings)
-    updated_settings["xrayTemplateConfig"] = json.dumps(merged, ensure_ascii=False, indent=2)
-    api("setting/update", updated_settings)
-    api("server/restartXrayService", {})
+    tpl, test_url = read_xray()
+    write_xray(templates.merge_node_xray_dns(tpl), test_url)
 
     existing = api("inbounds/list") or []
     vless_port = node["ports"]["vless"]
@@ -773,11 +806,7 @@ def deploy_bot(
                 continue
             save(target, extracted.read(), 0o644)
 
-    compose_cmd = (
-        ["docker", "compose"]
-        if run("docker", "compose", "version", check=False)
-        else ["docker-compose"]
-    )
+    compose_cmd = compose_command()
 
     if lab:
         save(
@@ -826,11 +855,7 @@ def deploy_bot(
 def teardown(host: dict) -> dict:
     """Remove all Sally-installed services, files, and UFW rules while preserving SSH."""
     if BOT_DIR.is_dir():
-        compose_cmd = (
-            ["docker", "compose"]
-            if run("docker", "compose", "version", check=False)
-            else ["docker-compose"]
-        )
+        compose_cmd = compose_command()
         run(*compose_cmd, "down", "--remove-orphans", check=False, cwd=BOT_DIR)
         _rm_tree(BOT_DIR)
 
@@ -900,8 +925,141 @@ def teardown(host: dict) -> dict:
     return {"removed": True}
 
 
+def compose_command():
+    return ["docker", "compose"] if run("docker", "compose", "version", check=False) else ["docker-compose"]
+
+
+def update_bot_panel_url(url: str, *, lab: bool):
+    env_file = BOT_DIR / ("lab.env.example" if lab else ".env")
+    old = env_file.read_text(encoding="utf-8")
+    new, count = re.subn(r"^PANEL_URL=.*$", lambda _: "PANEL_URL=" + url, old, flags=re.MULTILINE)
+    if count != 1:
+        raise RuntimeError("Ожидалась одна переменная PANEL_URL")
+    cmd = compose_command()
+
+    def apply():
+        if lab:
+            run(*cmd, "-f", "compose.lab.yaml", "config", "-q", cwd=BOT_DIR)
+        else:
+            run(*cmd, "up", "-d", "--no-deps", "bot", cwd=BOT_DIR)
+            _wait_bot_ready(cmd)
+
+    if save(env_file, new):
+        try:
+            apply()
+        except Exception:
+            save(env_file, old)
+            apply()
+            raise
+
+
+def service_status(host, *, lab, has_bot):
+    names = ["x-ui", "caddy"]
+    if host["id"] == "master":
+        names.append("haproxy")
+    states = run("systemctl", "is-active", *names, check=False).splitlines()
+    services = dict(zip(names, states))
+    if has_bot:
+        for name in ("bot", "diag"):
+            if lab:
+                services[name] = "lab (без запуска)"
+                continue
+            cid = run(*compose_command(), "ps", "-q", name, cwd=BOT_DIR, check=False)
+            services[name] = run("docker", "inspect", "-f",
+                                 "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}",
+                                 cid, check=False) if cid else "stopped"
+    return {"path": _web_base_path(), "services": services}
+
+
+def set_panel_path(host, path, *, plan, lab):
+    if not re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)?", path):
+        raise ValueError("Недопустимый путь")
+    result = run("./x-ui", "setting", "-webBasePath", path, cwd=PANEL)
+    if "Base URI path set successfully" not in result:
+        raise RuntimeError("Панель не приняла webBasePath")
+    save(STATE / "web_base_path", path)
+    run("systemctl", "restart", "x-ui")
+    wait_panel()
+    schedule_geo()
+    web(host, plan=plan, lab=lab)
+
+
+def node_vless(host):
+    matches = [ib for ib in api("inbounds/list") if ib["protocol"] == "vless"
+               and ib["port"] == host["ports"]["vless"] and not ib.get("nodeId")]
+    if len(matches) != 1:
+        raise RuntimeError("Ожидался один локальный VLESS")
+    return matches[0]
+
+
+def sync_flows(host, actual, wanted):
+    # A panel form save retains stored clients. Repair only the affected inbound links.
+    def flows(ib):
+        return {(c["email"], c["id"]): c.get("flow", "") for c in ib["settings"]["clients"]}
+
+    current, expected = flows(actual), flows(wanted)
+    if current.keys() != expected.keys():
+        raise RuntimeError("Изменился состав клиентов VLESS")
+    for identity, flow in expected.items():
+        if current[identity] != flow:
+            query = urllib.parse.urlencode({"email": identity[0], "inboundIds": wanted["id"]})
+            api("clients/update?" + query, {"flow": flow})
+    if flows(node_vless(host)) != expected:
+        raise RuntimeError("Панель не применила flow клиентов")
+
+
 def handle(op: str, host: dict, args: dict):
     lab = bool(args.get("lab", False))
+    if op in {"status", "restart", "credentials", "base_path", "set_path", "bot_url", "vless", "update_vless"}:
+        check_host(host, lab=lab)
+        if (STATE / "owner").read_text().strip() != host["id"]:
+            raise RuntimeError("Сервер не принадлежит этому плану")
+    if op == "status":
+        return service_status(host, lab=lab, has_bot=args["has_bot"])
+    if op == "restart":
+        if args["xray"]:
+            api("server/restartXrayService", {})
+        else:
+            units = ["x-ui", "caddy"]
+            if host["id"] == "master":
+                units.append("haproxy")
+            run("systemctl", "restart", *units)
+            wait_panel()
+            if args["has_bot"] and not lab:
+                cmd = compose_command()
+                run(*cmd, "restart", "diag", "bot", cwd=BOT_DIR)
+                _wait_bot_ready(cmd)
+        wait_xray()
+        return True
+    if op == "credentials":
+        api("setting/updateUser", args["form"])
+        save(STATE / "configured", args["form"]["newUsername"])
+        if lab:
+            save(STATE / "lab.password", args["form"]["newPassword"])
+        return True
+    if op == "base_path":
+        return _web_base_path()
+    if op == "set_path":
+        return set_panel_path(host, args["path"], plan=args.get("plan"), lab=lab)
+    if op == "bot_url":
+        return update_bot_panel_url(args["url"], lab=lab)
+    if op == "vless":
+        return node_vless(host)
+    if op == "update_vless":
+        ib = args["inbound"]
+        if ib["id"] != node_vless(host)["id"]:
+            raise RuntimeError("VLESS изменился")
+        api(f"inbounds/update/{ib['id']}", ib)
+        sync_flows(host, node_vless(host), ib)
+        api("server/restartXrayService", {})
+        wait_xray()
+        return node_vless(host)
+    if op == "dns_ready" and lab:
+        check_host(host, lab=True)
+        runtime = json.loads((PANEL / "bin/config.json").read_text())
+        return any(o.get("tag") == "dns_out" for o in runtime["outbounds"]) and any(
+            r.get("outboundTag") == "dns_out" and str(r.get("port")) == "53" for r in runtime["routing"]["rules"]
+        )
     if op == "inspect":
         return inspect_host(host, lab=lab, has_bot=bool(args.get("has_bot")))
     if op == "packages":

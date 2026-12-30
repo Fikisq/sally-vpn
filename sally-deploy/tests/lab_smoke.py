@@ -36,8 +36,20 @@ def smoke() -> None:
     if not str(settings.get("subJsonRoutingRules") or "").startswith("happ://routing/onadd/"):
         raise RuntimeError("Профиль маршрутизации subJsonRoutingRules не задан")
 
+    runtime = json.loads((guest.PANEL / "bin/config.json").read_text())
+    for node in plan["nodes"]:
+        if node.get("cascade_domain"):
+            tag = "cascade-" + node["id"]
+            outbound = next((o for o in runtime["outbounds"] if o.get("tag") == tag), None)
+            if not outbound or outbound["streamSettings"]["network"] != node["transport"]:
+                raise RuntimeError(f"В конфигурации Xray отсутствует ожидаемый {tag}")
+            if not any(r.get("outboundTag") == tag for r in runtime["routing"]["rules"]):
+                raise RuntimeError(f"Нет правила для {tag}")
+
     # Verify dns_out on every foreign node
     for n in plan["nodes"]:
+        if not deploy.call(n, "dns_ready", lab=True):
+            raise RuntimeError(f"Не настроен dns_out на {n['id']}")
         info = deploy.call(n, "inspect", lab=True, has_bot=(plan["bot"]["host"] == n["id"]))
         for svc, st in info["services"].items():
             if st != "active":

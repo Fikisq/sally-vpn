@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import copy
 import io
 import json
 import os
@@ -329,7 +330,7 @@ def _install_lab_ca_bundle(pem_chunks: list[str]) -> None:
         guest.wait_panel()
 
 
-def _register_node(node: dict, sync_token: str, *, lab: bool) -> int:
+def _register_node(node: dict, sync_token: str, *, lab: bool, path: str = "/") -> int:
     nodes = guest.api("nodes/list") or []
     existing = next(
         (n for n in nodes if n.get("name") == node["id"] or n.get("address") == node["domain"]),
@@ -341,7 +342,7 @@ def _register_node(node: dict, sync_token: str, *, lab: bool) -> int:
         "scheme": "https",
         "address": node["domain"],
         "port": node["ports"]["panel"],
-        "basePath": "/",
+        "basePath": path,
         "apiToken": sync_token,
         "enable": True,
         "allowPrivateAddress": bool(lab),
@@ -525,14 +526,9 @@ def _sync_master_cascades(
         )
         cascades_cfg.append({"node_id": node["id"], "inbound_tag": inbound_tag, "outbound": outbound})
 
-    settings = guest.api("setting/all", {}) or {}
-    raw_tpl = settings.get("xrayTemplateConfig") or "{}"
-    tpl = json.loads(raw_tpl) if isinstance(raw_tpl, str) else raw_tpl
+    tpl, test_url = guest.read_xray()
     merged = templates.merge_master_xray_cascades(tpl, cascades_cfg, replace_all=replace_all)
-    updated = dict(settings)
-    updated["xrayTemplateConfig"] = json.dumps(merged, ensure_ascii=False, indent=2)
-    guest.api("setting/update", updated)
-    guest.api("server/restartXrayService", {})
+    guest.write_xray(merged, test_url)
 
 
 def _load_sally_profile_meta() -> dict:
@@ -687,52 +683,41 @@ def install(
         art = ensure_artifacts(plan)
 
         STATE_DB.record_step(run_id, "packages_and_ufw")
-        call(master, "packages", lab=lab, has_bot=(bot_host_id == "master"))
-        parallel(nodes, lambda n: call(n, "packages", lab=lab, has_bot=(bot_host_id == n["id"])))
+        parallel(all_hosts, lambda h: call(h, "packages", lab=lab, has_bot=(bot_host_id == h["id"])))
         parallel(nodes, lambda n: _push_stock_archive(n, lab=lab))
-
-        call(master, "system", trusted=trusted, lab=lab, has_bot=(bot_host_id == "master"))
-        parallel(nodes, lambda n: call(n, "system", trusted=trusted, lab=lab, has_bot=(bot_host_id == n["id"])))
+        parallel(all_hosts, lambda h: call(h, "system", trusted=trusted, lab=lab, has_bot=(bot_host_id == h["id"])))
 
         STATE_DB.record_step(run_id, "panels_and_web")
-        master_panel = call(
-            master,
-            "panel",
-            password=passwords.get("master"),
-            master_binary_sha256=art["master_binary_sha256"],
-            lab=lab,
-            auto=auto,
-        )
-        node_panels = parallel(
-            nodes,
-            lambda n: call(n, "panel", password=passwords.get(n["id"]), lab=lab, auto=auto),
-        )
-
-        master_web = call(master, "web", plan=plan, lab=lab)
-        node_webs = parallel(nodes, lambda n: call(n, "web", lab=lab))
-
+        panels = parallel(all_hosts, lambda h: call(
+            h, "panel", password=passwords.get(h["id"]), lab=lab, auto=auto,
+            master_binary_sha256=art["master_binary_sha256"] if h is master else "",
+        ))
+        webs = parallel(all_hosts, lambda h: call(h, "web", plan=plan if h is master else None, lab=lab))
         if lab:
-            _install_lab_ca_bundle([master_web.get("ca", ""), *(w.get("ca", "") for w in node_webs.values())])
+            _install_lab_ca_bundle([w.get("ca", "") for w in webs.values()])
 
         profile = json.loads((HERE / "assets" / "profile.json").read_text(encoding="utf-8"))
         call(master, "configure_master_subscriptions", plan=plan, profile=profile, lab=lab)
 
-        STATE_DB.record_step(run_id, "nodes_and_xray")
-        node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
-        node_db_ids = {
-            n["id"]: _register_node(n, node_panels[n["id"]]["node_sync_token"], lab=lab)
-            for n in nodes
-        }
-        _wait_nodes_online(node_db_ids)
-        for n in nodes:
-            _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]], node_xray[n["id"]])
+        STATE_DB.record_step(run_id, "nodes_xray_and_bot")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            bot = pool.submit(
+                _deploy_bot_if_enabled, plan, bot_secrets=bot_secrets, web_base_path=panels["master"]["web_base_path"],
+            )
+            node_xray = parallel(nodes, lambda n: call(n, "configure_node_xray", lab=lab))
+            node_db_ids = {
+                n["id"]: _register_node(n, panels[n["id"]]["node_sync_token"], lab=lab, path=panels[n["id"]].get("web_base_path", "/"))
+                for n in nodes
+            }
+            _wait_nodes_online(node_db_ids)
+            for n in nodes:
+                _ensure_node_inbounds_on_master(n, node_db_ids[n["id"]], node_xray[n["id"]])
 
-        STATE_DB.record_step(run_id, "cascades_and_failover")
-        _sync_master_cascades(plan, node_xray)
-        sync_sally_failover_profile(plan)
+            STATE_DB.record_step(run_id, "cascades_and_failover")
+            _sync_master_cascades(plan, node_xray)
+            sync_sally_failover_profile(plan)
 
-        STATE_DB.record_step(run_id, "bot")
-        _deploy_bot_if_enabled(plan, bot_secrets=bot_secrets, web_base_path=master_panel["web_base_path"])
+            bot.result()
 
         parallel(all_hosts, lambda h: call(h, "complete", lab=lab))
         STATE_DB.save_plan(plan, step="ready")
@@ -767,7 +752,7 @@ def add_node(
         parallel(peers, lambda h: call(h, "update_ufw_peers", trusted=trusted, lab=lab))
 
         node_xray = call(added, "configure_node_xray", lab=lab)
-        node_db_id = _register_node(added, panel_res["node_sync_token"], lab=lab)
+        node_db_id = _register_node(added, panel_res["node_sync_token"], lab=lab, path=panel_res.get("web_base_path", "/"))
         _wait_nodes_online({added["id"]: node_db_id})
         _ensure_node_inbounds_on_master(added, node_db_id, node_xray)
 
@@ -817,18 +802,13 @@ def remove_node(plan: dict, node_id: str, *, wipe_host: bool = False) -> dict:
             for ib in inbounds:
                 if ib.get("nodeId") is None and ib.get("port") == target["cascade_port"]:
                     guest.api(f"inbounds/del/{ib['id']}", {})
-            settings = guest.api("setting/all", {}) or {}
-            raw_tpl = settings.get("xrayTemplateConfig") or "{}"
-            tpl = json.loads(raw_tpl) if isinstance(raw_tpl, str) else raw_tpl
+            tpl, test_url = guest.read_xray()
             tag = f"cascade-{node_id}"
             tpl["outbounds"] = [o for o in (tpl.get("outbounds") or []) if o.get("tag") != tag]
             routing = dict(tpl.get("routing") or {})
             routing["rules"] = [r for r in (routing.get("rules") or []) if r.get("outboundTag") != tag]
             tpl["routing"] = routing
-            new_settings = dict(settings)
-            new_settings["xrayTemplateConfig"] = json.dumps(tpl, ensure_ascii=False, indent=2)
-            guest.api("setting/update", new_settings)
-            guest.api("server/restartXrayService", {})
+            guest.write_xray(tpl, test_url)
 
         if node_rec is not None:
             for ib in inbounds:
@@ -855,3 +835,155 @@ def uninstall(plan: dict) -> None:
         parallel(nodes, lambda n: call(n, "teardown", lab=lab))
         call(master, "teardown", lab=lab)
     STATE_DB.clear()
+
+
+def node_record(node):
+    for record in guest.api("nodes/list"):
+        if record["name"] == node["id"] and record["address"] == node["domain"]:
+            return record
+    raise RuntimeError("Нода не найдена на мастере")
+
+
+def update_panel_credentials(plan, hosts, login, password, current):
+    lab = plan["lab"]
+    for host in hosts:
+        candidate = copy.deepcopy(plan)
+        target = next(h for h in [candidate["master"], *candidate["nodes"]] if h["id"] == host["id"])
+        target["login"] = login or host["login"]
+        model.normalize_plan(candidate)
+        with connections([host], lab=lab):
+            old, otp = current(host)
+            call(host, "credentials", lab=lab, form={
+                "oldUsername": host["login"], "oldPassword": old, "twoFactorCode": otp,
+                "newUsername": target["login"], "newPassword": password or old,
+            })
+        host["login"] = target["login"]
+        STATE_DB.save_plan(plan)
+        print(f"  {host['id']} · данные обновлены")
+
+
+def reset_path(plan, host):
+    lab = plan["lab"]
+    master = host["id"] == "master"
+    bot_id = plan["bot"]["host"] if master else None
+    bot = next((h for h in [plan["master"], *plan["nodes"]] if h["id"] == bot_id), None)
+    peers = [host, bot] if bot and bot != host else [host]
+    record = None if master else node_record(host)
+    with connections(peers, lab=lab):
+        old = call(host, "base_path", lab=lab)
+        new = "/" + secrets.token_hex(8) + "/"
+
+        def apply(path):
+            call(host, "set_path", lab=lab, path=path, plan=plan if master else None)
+            if record:
+                fields = ("name", "remark", "scheme", "address", "port", "enable", "allowPrivateAddress",
+                          "tlsVerifyMode", "pinnedCertSha256", "inboundSyncMode", "inboundTags", "outboundTag")
+                payload = {k: record[k] for k in fields if k in record}
+                guest.api(f"nodes/update/{record['id']}", {**payload, "basePath": path})
+                probe_node(record["id"])
+            if bot:
+                url = f"https://{host['domain']}:{host['ports']['panel']}{path}"
+                call(bot, "bot_url", url=url, lab=lab)
+
+        try:
+            apply(new)
+        except Exception as exc:
+            try:
+                apply(old)
+            except Exception as rollback:  # noqa: BLE001 - preserve both failures
+                raise RuntimeError(f"Проверьте путь панели и связи после ошибки отката: {rollback}") from exc
+            raise
+
+
+def probe_node(db_id):
+    result = guest.api(f"nodes/probe/{db_id}", {})
+    if result.get("status") != "online" or result.get("xrayState", "running") != "running":
+        raise RuntimeError("Мастер не видит ноду")
+
+
+def changed_transport(node, inbound, transport):
+    if transport not in {"tcp", "xhttp"}:
+        raise ValueError("Неизвестный транспорт")
+    ib = copy.deepcopy(inbound)
+    stream = ib["streamSettings"]
+    rs = stream["realitySettings"]
+    keys = {"private_key": rs["privateKey"], "public_key": rs["settings"]["publicKey"], "short_ids": rs["shortIds"]}
+    if transport == "xhttp":
+        base = templates.build_vless_xhttp_inbound(node, **keys, xhttp_path="/api/v2/" + secrets.token_hex(6))
+    else:
+        base = templates.build_vless_tcp_inbound(node, **keys)
+    stream.pop("tcpSettings", None)
+    stream.pop("xhttpSettings", None)
+    stream["network"] = transport
+    field = transport + "Settings"
+    stream[field] = base["streamSettings"][field]
+    ib["disableFlow"] = transport == "xhttp"
+    for client in ib["settings"]["clients"]:
+        client["flow"] = "" if ib["disableFlow"] else "xtls-rprx-vision"
+    return ib
+
+
+def sync_transport(node, db_id, ib):
+    probe_node(db_id)
+    stream = ib["streamSettings"]
+    network = stream["network"]
+    path = stream.get("xhttpSettings", {}).get("path", "")
+    for _ in range(30):
+        mirror = next((r for r in guest.api("inbounds/list") if r.get("nodeId") == db_id
+                       and r["protocol"] == "vless" and r["port"] == ib["port"]), None)
+        if mirror:
+            remote = mirror["streamSettings"]
+            if (remote["network"] == network
+                    and remote.get("xhttpSettings", {}).get("path", "") == path
+                    and {c["id"]: c.get("flow", "") for c in mirror["settings"]["clients"]}
+                    == {c["id"]: c.get("flow", "") for c in ib["settings"]["clients"]}):
+                break
+        time.sleep(1)
+    else:
+        raise RuntimeError("На мастере не обновился транспорт")
+    if not node.get("cascade_domain"):
+        return
+    tpl, test_url = guest.read_xray()
+    tag = "cascade-" + node["id"]
+    outbound = next((o for o in tpl["outbounds"] if o.get("tag") == tag), None)
+    if not outbound:
+        raise RuntimeError("Не найден " + tag)
+    settings = outbound["settings"]
+    user = settings["vnext"][0]["users"][0] if "vnext" in settings else settings
+    rs = stream["realitySettings"]
+    updated = templates.build_cascade_outbound(
+        {**node, "transport": network}, client_uuid=user["id"], public_key=rs["settings"]["publicKey"],
+        short_id=rs["shortIds"][0], xhttp_path=path,
+    )
+    outbound["streamSettings"] = updated["streamSettings"]
+    user["flow"] = updated["settings"]["flow"]
+    guest.write_xray(tpl, test_url)
+
+
+def switch_node_transport(plan, node, transport):
+    db_id = node_record(node)["id"]
+    lab = plan["lab"]
+    with connections([node], lab=lab):
+        old = call(node, "vless", lab=lab)
+        if old["streamSettings"]["network"] != node["transport"]:
+            raise RuntimeError("Транспорт на ноде отличается от плана")
+        if node["transport"] == transport:
+            return
+        new = changed_transport(node, old, transport)
+        try:
+            result = call(node, "update_vless", lab=lab, inbound=new)
+            if (result["streamSettings"]["network"] != transport
+                    or result["streamSettings"]["realitySettings"] != old["streamSettings"]["realitySettings"]):
+                raise RuntimeError("Нода не приняла новый транспорт")
+            sync_transport(node, db_id, result)
+            changed = copy.deepcopy(plan)
+            next(n for n in changed["nodes"] if n["id"] == node["id"])["transport"] = transport
+            STATE_DB.save_plan(changed)
+        except Exception as exc:
+            try:
+                call(node, "update_vless", lab=lab, inbound=old)
+                sync_transport(node, db_id, old)
+            except Exception as rollback:  # noqa: BLE001 - preserve both failures
+                raise RuntimeError(f"Не удалось подтвердить откат транспорта: {rollback}") from exc
+            raise
+        node["transport"] = transport

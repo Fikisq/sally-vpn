@@ -5,8 +5,10 @@ import argparse
 import getpass
 import json
 import os
+import shlex
 from pathlib import Path
 
+import guest
 import model
 
 import deploy
@@ -255,66 +257,143 @@ def run_fresh_wizard(*, lab: bool = False) -> tuple[dict, dict[str, str], dict |
     return plan, passwords, bot_secrets
 
 
+SHORTCUT = Path("/usr/local/bin/sally")
+
+
+def shortcut(lab, *, remove=False):
+    script = shlex.quote(str(Path(__file__).resolve()))
+    body = f'#!/bin/sh\nexec /usr/bin/python3 -B {script}{" --lab" if lab else ""} "$@"\n'
+    if SHORTCUT.is_symlink() or (SHORTCUT.exists() and SHORTCUT.read_bytes() != body.encode()):
+        print(f"  {SHORTCUT} занят. Запускайте sally.py вручную.")
+    elif remove:
+        SHORTCUT.unlink(missing_ok=True)
+    else:
+        guest.save(SHORTCUT, body, 0o755)
+
+
+def show_status(plan):
+    master = plan["master"]
+    lab = plan["lab"]
+    for host in [master, *plan["nodes"]]:
+        try:
+            with deploy.connections([host], lab=lab):
+                info = deploy.call(host, "status", lab=lab, has_bot=plan["bot"]["host"] == host["id"])
+            url = f"https://{host['domain']}:{host['ports']['panel']}{info['path']}"
+            print(f"  {host['id']} · {url} · {host['login']} · {host.get('transport', 'мастер')}")
+            print("    " + " · ".join(f"{key}={value}" for key, value in info["services"].items()))
+        except (RuntimeError, OSError, ValueError) as exc:
+            print(f"  {host['id']} · статус недоступен ({type(exc).__name__})")
+    if master["subscriptions"]:
+        for key in ("sub_path", "sub_json_path"):
+            print(f"  Подписки · https://{master['domain']}{master[key]}")
+
+
+def select_hosts(plan, *, nodes_only=False, multiple=False):
+    hosts = list(plan["nodes"])
+    if not nodes_only:
+        hosts.insert(0, plan["master"])
+    if not hosts:
+        print("  Нет доступных нод.")
+        return []
+    for i, h in enumerate(hosts, 1):
+        suffix = " [БОТ]" if plan["bot"]["host"] == h["id"] else ""
+        print(f"  {i}. {h['name']} ({h['id']}){suffix}")
+    if multiple:
+        print(f"  {len(hosts)+1}. Все")
+    num = ask_int("Выберите сервер (0 — назад)", 0)
+    if multiple and num == len(hosts)+1:
+        return hosts
+    return [hosts[num-1]] if 1 <= num <= len(hosts) else []
+
+
+def add_interactive(plan):
+    ip = ask("IPv4 новой ноды")
+    node, node_pw = _prompt_node(
+        default_login=plan["master"]["login"],
+        common_login=False,
+        common_password="",
+        index=len(plan["nodes"]) + 1,
+        ip=ip,
+    )
+    if ask_yes(f"Поднять каскад «Запас» для {node['name']}?", default=False):
+        node["cascade_domain"] = ask(f"Поддомен на мастере для {model.reserve_name(node)}")
+    return deploy.add_node(plan, node, password=node_pw, auto=plan["lab"])
+
+
+def current_credentials(host):
+    old = ask_password(f"Текущий пароль {host['id']}")
+    return old, getpass.getpass("  Код 2FA (Enter, если отключена): ").strip()
+
+
 def run_manage_menu(plan: dict) -> None:
-    print("\n=== Sally Deploy · Управление инфраструктурой ===")
-    print("  1. Добавить ноду")
-    print("  2. Удалить одну ноду")
-    print("  3. Удалить всю инфраструктуру")
-    print("  0. Выход")
-    choice = ask("Выберите действие", "0")
-
-    if choice == "0":
-        return
-
-    if choice == "1":
-        ip = ask("IPv4 новой ноды")
-        node, node_pw = _prompt_node(
-            default_login=plan["master"]["login"],
-            common_login=False,
-            common_password="",
-            index=len(plan["nodes"]) + 1,
-            ip=ip,
-        )
-        if ask_yes(f"Поднять каскад «Запас» для {node['name']}?", default=False):
-            node["cascade_domain"] = ask(f"Поддомен на мастере для {model.reserve_name(node)}")
-        deploy.add_node(plan, node, password=node_pw, auto=bool(plan.get("lab")))
-        print("  ✓ Нода добавлена. Не забудьте привязать новые инбаунды к нужным клиентам в 3x-ui (и в настройках бота).")
-        return
-
-    if choice == "2":
-        if not plan["nodes"]:
-            print("  Нет зарубежных нод для удаления.")
-            return
-        for idx, n in enumerate(plan["nodes"], 1):
-            bot_tag = " [БОТ]" if (plan.get("bot") or {}).get("host") == n["id"] else ""
-            print(f"  {idx}. {n['id']} · {n['name']} ({n['ip']}){bot_tag}")
-        sel = ask_int("Номер ноды для удаления", 0)
-        if not 1 <= sel <= len(plan["nodes"]):
-            return
-        target = plan["nodes"][sel - 1]
-        if (plan.get("bot") or {}).get("host") == target["id"]:
-            print(f"  ВНИМАНИЕ: на ноде {target['id']} размещён Telegram-бот!")
-            if not ask_yes("Продолжить удаление ноды с ботом?", default=False):
+    while True:
+        print("""
+=== Sally VPN ===
+  1. Настройки, ссылки и статус
+  2. Сменить логин / пароль
+  3. Сбросить Web Base Path
+  4. Сменить транспорт ноды (TCP ↔ XHTTP)
+  5. Добавить ноду
+  6. Удалить одну ноду
+  7. Перезапустить службы / Xray
+  8. Удалить всю инфраструктуру
+  0. Выход""")
+        choice = ask("Выберите действие", "0")
+        try:
+            if choice == "0":
                 return
-        wipe = ask_yes(
-            "Удалить 3x-ui, Caddy и правила UFW (кроме SSH) на самой ноде?",
-            default=False,
-        )
-        deploy.remove_node(plan, target["id"], wipe_host=wipe)
-        print(f"  ✓ Нода {target['id']} удалена.")
-        return
-
-    if choice == "3":
-        print("  ВНИМАНИЕ: будут удалены все службы Sally (3x-ui, Caddy, HAProxy, бот, UFW кроме SSH).")
-        confirm = ask("Для подтверждения введите слово DELETE", "")
-        if confirm != "DELETE":
-            print("  Отменено.")
-            return
-        deploy.uninstall(plan)
-        print("  ✓ Инфраструктура удалена.")
-        return
-
-    print("  Неизвестный пункт.")
+            if choice == "1":
+                show_status(plan)
+                continue
+            if choice == "8":
+                print("  Будут удалены панели, бот и службы Sally на всех серверах.")
+                if ask("Для подтверждения введите DELETE") == "DELETE":
+                    deploy.uninstall(plan)
+                    shortcut(plan["lab"], remove=True)
+                    return
+                continue
+            if choice == "5":
+                plan = add_interactive(plan)
+                print("  Назначьте инбаунды клиентам в панели.")
+                show_status(plan)
+                continue
+            if choice not in ("2", "3", "4", "6", "7"):
+                continue
+            hosts = select_hosts(plan, nodes_only=choice in ("4", "6"), multiple=choice in ("2", "7"))
+            if not hosts:
+                continue
+            host = hosts[0]
+            if choice == "2":
+                login = ask("Новый логин (Enter — оставить)")
+                pw = getpass.getpass("  Новый пароль (Enter — оставить): ")
+                if pw and pw != ask_password("Повторите пароль"):
+                    print("  Пароли не совпали.")
+                elif pw or login:
+                    deploy.update_panel_credentials(plan, hosts, login, pw, current_credentials)
+            elif choice == "3" and ask_yes("Сменить путь и перезапустить панель?"):
+                deploy.reset_path(plan, host)
+                show_status(plan)
+            elif choice == "4":
+                transport = "tcp" if host["transport"] == "xhttp" else "xhttp"
+                if ask_yes(f"Переключить на {transport.upper()}? Клиентам потребуется обновить подписку"):
+                    deploy.switch_node_transport(plan, host, transport)
+                    print("  Транспорт обновлён.")
+            elif choice == "6":
+                if plan["bot"]["host"] == host["id"] and not ask_yes("Удалить ноду с ботом?"):
+                    continue
+                wipe = ask_yes("Удалить службы Sally на самой ноде?")
+                if ask_yes(f"Подтвердить удаление {host['id']}?"):
+                    plan = deploy.remove_node(plan, host["id"], wipe_host=wipe)
+            elif choice == "7":
+                mode = ask("1 — Xray, 2 — все службы Sally, 0 — назад", "0")
+                if mode in ("1", "2"):
+                    with deploy.connections(hosts, lab=plan["lab"]):
+                        for h in hosts:
+                            deploy.call(h, "restart", xray=mode == "1", lab=plan["lab"],
+                                        has_bot=plan["bot"]["host"] == h["id"])
+                            print(f"  {h['id']} · перезапущено")
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"  Ошибка · {exc}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -337,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         if not existing:
             raise SystemExit("Развёрнутая инфраструктура не найдена")
         deploy.uninstall(existing)
+        shortcut(args.lab, remove=True)
         return 0
 
     if args.remove_node:
@@ -353,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         if not existing:
             raise SystemExit("Развёрнутая инфраструктура не найдена")
         node = json.loads(args.add_node.read_text(encoding="utf-8"))
-        deploy.add_node(existing, node, password=None, auto=True)
+        show_status(deploy.add_node(existing, node, password=None, auto=True))
         return 0
 
     if args.plan:
@@ -361,15 +441,20 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--plan предназначен для неинтерактивного прогона с --lab --yes-lab")
         raw = json.loads(args.plan.read_text(encoding="utf-8"))
         plan = model.normalize_plan(raw, lab=True)
-        deploy.install(plan, passwords={}, bot_secrets=None, auto=True)
+        installed = deploy.install(plan, passwords={}, bot_secrets=None, auto=True)
+        shortcut(args.lab)
+        show_status(installed)
         return 0
 
     if existing is not None:
+        shortcut(args.lab)
         run_manage_menu(existing)
         return 0
 
     plan, passwords, bot_secrets = run_fresh_wizard(lab=args.lab)
-    deploy.install(plan, passwords=passwords, bot_secrets=bot_secrets, auto=False)
+    installed = deploy.install(plan, passwords=passwords, bot_secrets=bot_secrets, auto=False)
+    shortcut(args.lab)
+    show_status(installed)
     return 0
 
 

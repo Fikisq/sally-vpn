@@ -1,0 +1,254 @@
+import copy
+import json
+import ssl
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import guest
+import model
+import sally
+import templates
+
+import deploy
+
+
+@pytest.fixture
+def plan(tmp_path, monkeypatch):
+    monkeypatch.setattr(deploy, "STATE_DB", model.StateDB(tmp_path / "deploy.sqlite"))
+    return model.normalize_plan(
+        json.loads((deploy.HERE / "lab/plan.json").read_text(encoding="utf8"))
+    )
+
+
+def test_switch_preserves_identity(plan):
+    n = plan["nodes"][0]
+    ib = templates.build_vless_tcp_inbound(n, private_key="key", public_key="pub", short_ids=["aa"])
+    ib["id"] = 12
+    ib["settings"]["clients"] = [{"id": "abc", "email": "one", "flow": "xtls-rprx-vision"}]
+    new = deploy.changed_transport(n, ib, "xhttp")
+    assert new["streamSettings"]["realitySettings"] == ib["streamSettings"]["realitySettings"]
+    assert new["streamSettings"]["xhttpSettings"]["mode"] == "stream-up"
+    assert new["settings"]["clients"][0]["flow"] == ""
+    assert "tcpSettings" not in new["streamSettings"]
+    back = deploy.changed_transport(n, new, "tcp")
+    assert back["settings"] == ib["settings"]
+    assert back["id"] == 12
+    assert "xhttpSettings" not in back["streamSettings"]
+
+
+def test_update_bot_panel_url_rolls_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(guest, "BOT_DIR", tmp_path)
+    env = tmp_path / ".env"
+    old = "PANEL_URL=https://test/old/\nPANEL_TOKEN=keep\n"
+    env.write_text(old)
+    calls = []
+    monkeypatch.setattr(guest, "run", lambda *a, **k: calls.append(a) or "ok")
+
+    def ready(cmd):
+        if "/new/" in env.read_text():
+            raise RuntimeError("unready")
+
+    monkeypatch.setattr(guest, "_wait_bot_ready", ready)
+    with pytest.raises(RuntimeError, match="unready"):
+        guest.update_bot_panel_url("https://test/new/", lab=False)
+    assert env.read_text() == old
+    assert len([a for a in calls if "--no-deps" in a and a[-1] == "bot"]) == 2
+
+
+def test_update_panel_credentials_partial(plan, monkeypatch):
+    def call(host, op, **args):
+        if host["id"] != "master":
+            raise RuntimeError("denied")
+
+    monkeypatch.setattr(deploy, "call", call)
+    with pytest.raises(RuntimeError):
+        deploy.update_panel_credentials(
+            plan, [plan["master"], plan["nodes"][0]], "newlogin", "secret123", lambda h: ("old", "")
+        )
+    saved = deploy.STATE_DB.load_plan()
+    assert saved["master"]["login"] == "newlogin"
+    assert saved["nodes"][0]["login"] == "admin"
+    assert "secret123" not in json.dumps(saved)
+
+
+def test_reset_path_rollback_on_bot_error(plan, monkeypatch):
+    calls = []
+
+    def call(host, op, **args):
+        calls.append((host["id"], op, args.get("path")))
+        if op == "base_path":
+            return "/old/"
+        if op == "bot_url" and not args["url"].endswith("/old/"):
+            raise RuntimeError("bot unavailable")
+
+    monkeypatch.setattr(deploy, "call", call)
+    with pytest.raises(RuntimeError, match="bot unavailable"):
+        deploy.reset_path(plan, plan["master"])
+    assert ("master", "set_path", "/old/") in calls
+
+
+def test_management_loop(plan, monkeypatch, capsys):
+    answers = iter(["1", "0"])
+    monkeypatch.setattr("builtins.input", lambda label: next(answers))
+    monkeypatch.setattr(
+        deploy,
+        "call",
+        lambda *a, **k: {"path": "/base/", "services": {"x-ui": "active"}, "password": "forbidden"},
+    )
+    sally.run_manage_menu(copy.deepcopy(plan))
+    out = capsys.readouterr().out
+    assert out.count("8.") >= 2 and "forbidden" not in out
+    assert ":2053/base/" in out and "x-ui" in out
+
+
+def test_caddy_only_once_after_tls_delay(monkeypatch, tmp_path):
+    monkeypatch.setattr(guest, "STATE", tmp_path)
+    monkeypatch.setattr(guest.time, "sleep", lambda _: None)
+    ticks = iter(range(0, 1000, 5))
+    monkeypatch.setattr(guest.time, "monotonic", lambda: next(ticks))
+    calls = []
+    monkeypatch.setattr(guest, "run", lambda *a, **k: calls.append(a))
+
+    def fail(*a, **k):
+        raise ssl.SSLError("handshake")
+
+    monkeypatch.setattr(guest.urllib.request, "urlopen", fail)
+    with pytest.raises(RuntimeError):
+        guest.wait_https("https://test/", lab=False)
+    assert calls == [("systemctl", "restart", "caddy")]
+
+
+def test_switch_node_transport_rolls_back(plan, monkeypatch):
+    node = plan["nodes"][0]
+    ib = templates.build_vless_tcp_inbound(
+        node, private_key="key", public_key="pub", short_ids=["aa"]
+    )
+    ib["id"] = 10
+    applied = []
+
+    def call(host, op, **args):
+        if op == "vless":
+            return ib
+        applied.append(args["inbound"])
+        return applied[-1]
+
+    monkeypatch.setattr(deploy, "call", call)
+    monkeypatch.setattr(deploy, "node_record", lambda n: {"id": 11})
+
+    def sync(*args):
+        if len(applied) == 1:
+            raise RuntimeError("sync")
+
+    monkeypatch.setattr(deploy, "sync_transport", sync)
+    with pytest.raises(RuntimeError, match="sync"):
+        deploy.switch_node_transport(plan, node, "xhttp")
+    assert applied[-1] == ib
+    assert deploy.STATE_DB.load_plan() is None
+    assert node["transport"] == "tcp"
+
+
+def test_xray_form_wire_format(tmp_path, monkeypatch):
+    import io
+    import urllib.parse
+
+    monkeypatch.setattr(guest, "STATE", tmp_path)
+    (tmp_path / "admin.token").write_text("test")
+
+    def urlopen(req, timeout):
+        if req.full_url.endswith("/xray/"):
+            data = json.dumps(
+                {"xraySetting": {"dns": {}}, "outboundTestUrl": "https://example.org/"}
+            )
+            return io.BytesIO(json.dumps({"success": True, "obj": data}).encode())
+        if req.full_url.endswith("/server/status"):
+            return io.BytesIO(b'{"success":true,"obj":{"xray":{"state":"running"}}}')
+        if req.full_url.endswith("/restartXrayService"):
+            return io.BytesIO(b'{"success":true}')
+        assert req.full_url.endswith("/xray/update")
+        assert req.get_header("Content-type") == "application/x-www-form-urlencoded"
+        fields = urllib.parse.parse_qs(req.data.decode())
+        assert fields["outboundTestUrl"] == ["https://example.org/"]
+        assert json.loads(fields["xraySetting"][0]) == {"dns": {}}
+        return io.BytesIO(b'{"success":true}')
+
+    monkeypatch.setattr(guest.urllib.request, "urlopen", urlopen)
+    tpl, url = guest.read_xray()
+    guest.write_xray(tpl, url)
+
+
+def test_shortcut_preserves_unmanaged_file(tmp_path, monkeypatch):
+    shortcut = tmp_path / "sally"
+    monkeypatch.setattr(sally, "SHORTCUT", shortcut)
+    sally.shortcut(True)
+    assert "--lab" in shortcut.read_text()
+    sally.shortcut(True, remove=True)
+    assert not shortcut.exists()
+    shortcut.write_text("custom")
+    sally.shortcut(False)
+    assert shortcut.read_text() == "custom"
+
+
+@pytest.mark.parametrize("flat", [True, False])
+def test_sync_normalized_cascade(flat, plan, monkeypatch):
+    node = plan["nodes"][0]
+    ib = templates.build_vless_xhttp_inbound(
+        node, private_key="key", public_key="pub", short_ids=["aa"], xhttp_path="/path"
+    )
+    ib["nodeId"] = 1
+    user = {"id": "keep", "flow": "xtls-rprx-vision"}
+    outbound = {
+        "tag": "cascade-germany",
+        "settings": user if flat else {"vnext": [{"users": [user]}]},
+    }
+    monkeypatch.setattr(
+        guest, "api", lambda ep, *a: [ib] if ep == "inbounds/list" else {"status": "online"}
+    )
+    monkeypatch.setattr(guest, "read_xray", lambda: ({"outbounds": [outbound]}, "test"))
+    monkeypatch.setattr(guest, "write_xray", lambda *a: None)
+    deploy.sync_transport(node, 1, ib)
+    assert user == {"id": "keep", "flow": ""}
+    assert outbound["streamSettings"]["xhttpSettings"]["path"] == "/path"
+
+
+def test_flow_repair_only_for_selected_inbound(monkeypatch):
+    before = {"id": 42, "settings": {"clients": [{"email": "a+b", "id": "keep"}]}}
+    wanted = copy.deepcopy(before)
+    wanted["settings"]["clients"][0]["flow"] = "xtls-rprx-vision"
+    calls = []
+    monkeypatch.setattr(guest, "api", lambda endpoint, data: calls.append((endpoint, data)))
+    monkeypatch.setattr(guest, "node_vless", lambda h: wanted)
+    guest.sync_flows({}, before, wanted)
+    assert calls == [("clients/update?email=a%2Bb&inboundIds=42", {"flow": "xtls-rprx-vision"})]
+
+
+def test_flat_cascade_for_current_xray(plan):
+    n = plan["nodes"][0]
+    ob = templates.build_cascade_outbound(n, client_uuid="keep", public_key="pub", short_id="aa")
+    assert ob["settings"]["id"] == "keep"
+    assert ob["settings"]["flow"] == "xtls-rprx-vision"
+
+
+@pytest.mark.parametrize("error", [ssl.SSLCertVerificationError(), TimeoutError()])
+def test_no_restart_for_other_failures(error, monkeypatch, tmp_path):
+    monkeypatch.setattr(guest, "STATE", tmp_path)
+    monkeypatch.setattr(guest.time, "sleep", lambda _: None)
+    monkeypatch.setattr(guest, "run", lambda *a: pytest.fail("unexpected restart"))
+
+    def fail(*a, **k):
+        raise error
+
+    monkeypatch.setattr(guest.urllib.request, "urlopen", fail)
+    with pytest.raises(RuntimeError):
+        guest.wait_https("https://test/", lab=False)
+
+
+def test_xray_waits_for_running(monkeypatch):
+    states = iter(["stopped", "running"])
+    monkeypatch.setattr(guest, "api", lambda ep: {"xray": {"state": next(states)}})
+    monkeypatch.setattr(guest.time, "sleep", lambda s: None)
+    guest.wait_xray()
+    assert next(states, None) is None
