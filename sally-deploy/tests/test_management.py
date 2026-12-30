@@ -510,3 +510,21 @@ def test_switch_node_transport_restores_exact_outbound_when_write_xray_fails(pla
     with pytest.raises(RuntimeError, match="xray restart lost reply"):
         deploy.switch_node_transport(plan, node, "xhttp")
     assert tpl_state["outbounds"][0] == orig_outbound
+
+
+def test_web_preserves_existing_custom_site_index(plan, tmp_path, monkeypatch):
+    www = tmp_path / "www" / "sally"
+    monkeypatch.setattr(guest, "WWW_ROOT", www)
+    monkeypatch.setattr(guest, "STATE", tmp_path / "state")
+    monkeypatch.setattr(guest, "check_host", lambda *a, **k: "12")
+    monkeypatch.setattr(guest, "replace_config", lambda *a, **k: None)
+    monkeypatch.setattr(guest, "wait_https", lambda *a, **k: None)
+
+    custom_site = www / plan["master"]["domain"] / "index.html"
+    custom_site.parent.mkdir(parents=True)
+    custom_site.write_text("<h1>My Custom Mirror</h1>", encoding="utf-8")
+
+    guest.web(plan["master"], plan=plan, lab=True)
+    assert custom_site.read_text(encoding="utf-8") == "<h1>My Custom Mirror</h1>"
+    cascade_site = www / plan["nodes"][0]["cascade_domain"] / "index.html"
+    assert cascade_site.is_file()

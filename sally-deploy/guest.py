@@ -27,6 +27,7 @@ PANEL = Path("/usr/local/x-ui")
 ETC_XUI = Path("/etc/x-ui")
 SYSTEMD_DIR = Path("/etc/systemd/system")
 BOT_DIR = Path("/opt/sally-vpn")
+WWW_ROOT = Path("/var/www/sally")
 CA_LOCAL = Path("/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt")
 ARCHIVE_SHA = "7aa3b6126dc28e72605965e239cdb18fff87d065f555ac634694713b74ce3086"
 
@@ -493,9 +494,9 @@ def update_caddy_routes(host: dict, *, plan: dict | None = None, lab: bool = Fal
 
 def web(host: dict, *, plan: dict | None = None, lab: bool = False) -> dict:
     check_host(host, lab=lab)
-    Path("/var/www").mkdir(exist_ok=True)
+    WWW_ROOT.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
-        Path("/var/www").chmod(0o755)
+        WWW_ROOT.parent.chmod(0o755)
 
     is_master = host["id"] == "master"
     if is_master:
@@ -507,12 +508,16 @@ def web(host: dict, *, plan: dict | None = None, lab: bool = False) -> dict:
             if n.get("cascade_domain"):
                 domains.append((n["cascade_domain"], n.get("cascade_site", "minimal")))
         for dom, theme in domains:
-            save(Path("/var/www/sally") / dom / "index.html", templates.render_decoy_html(dom, theme), 0o644)
+            site_file = WWW_ROOT / dom / "index.html"
+            if not site_file.exists():
+                save(site_file, templates.render_decoy_html(dom, theme), 0o644)
         haproxy_cfg = templates.render_master_haproxy(plan)
         replace_config("haproxy", "/etc/haproxy/haproxy.cfg", haproxy_cfg, ["haproxy", "-c", "-f"])
     else:
         dom = host["domain"]
-        save(Path("/var/www/sally") / dom / "index.html", templates.render_decoy_html(dom, host["site"]), 0o644)
+        site_file = WWW_ROOT / dom / "index.html"
+        if not site_file.exists():
+            save(site_file, templates.render_decoy_html(dom, host["site"]), 0o644)
 
     update_caddy_routes(host, plan=plan, lab=lab)
 
